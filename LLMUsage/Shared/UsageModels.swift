@@ -189,10 +189,10 @@ enum ModelProvider: String, CaseIterable, Sendable {
     }
 
     private static let families: [(provider: Self, regex: NSRegularExpression)] = [
-        (.anthropic, try! NSRegularExpression(pattern: #"(?:^|[/.:])(?:claude|opus|sonnet|haiku)(?:$|[-_.])"#)),
-        (.openai, try! NSRegularExpression(pattern: #"(?:^|[/.:])(?:gpt|chatgpt|o[1-9][0-9]*)(?:$|[-_.])"#)),
-        (.google, try! NSRegularExpression(pattern: #"(?:^|[/.:])(?:gemini|gemma)(?:$|[-_.])"#)),
-        (.zai, try! NSRegularExpression(pattern: #"(?:^|[/.:])(?:glm|chatglm)(?:$|[-_.]|[0-9])"#)),
+        (.anthropic, try! NSRegularExpression(pattern: #"(?:^|[/.:])(?:claude|opus|sonnet|haiku)(?:$|[-_. ])"#)),
+        (.openai, try! NSRegularExpression(pattern: #"(?:^|[/.:])(?:gpt|chatgpt|o[1-9][0-9]*)(?:$|[-_. ])"#)),
+        (.google, try! NSRegularExpression(pattern: #"(?:^|[/.:])(?:gemini|gemma|learnlm|genie)(?:$|[-_. ]|[0-9])"#)),
+        (.zai, try! NSRegularExpression(pattern: #"(?:^|[/.:])(?:glm|chatglm)(?:$|[-_. ]|[0-9])"#)),
         (.deepseek, try! NSRegularExpression(pattern: #"(?:^|[/.:])deepseek(?:$|[-_.])"#)),
         (.qwen, try! NSRegularExpression(pattern: #"(?:^|[/.:])qwen(?:$|[-_.]|[0-9])"#)),
         (.moonshot, try! NSRegularExpression(pattern: #"(?:^|[/.:])(?:kimi|moonshot)(?:$|[-_.])"#)),

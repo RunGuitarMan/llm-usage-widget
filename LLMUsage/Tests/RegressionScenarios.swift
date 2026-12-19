@@ -158,6 +158,8 @@ enum RegressionScenarios {
                 ("us.anthropic.claude-opus-4-6-v1:0", .anthropic), ("sonnet-4", .anthropic),
                 ("gpt-6-astra", .openai), ("azure/openai/gpt-5", .openai), ("openai:o3-mini", .openai),
                 ("chatgpt-4o-latest", .openai), ("google/gemini-2.5-pro", .google), ("gemma-3-27b", .google),
+                ("gemini-4-carbon", .google), ("Gemini 4 Neon (High)", .google), ("gemini-helium", .google),
+                ("gemma3:27b", .google), ("gemini/genie-4", .google), ("gemini/learnlm-1.5-pro-experimental", .google),
                 ("GLM-5", .zai), ("glm4.7", .zai), ("zai/glm-5", .zai), ("z.ai:glm-4.5", .zai),
                 (" OpenRouter/z-ai/GLM-5 ", .zai), ("zhipuai/chatglm3-6b", .zai),
                 ("deepseek-chat", .deepseek), ("deepseek/deepseek-r1-distill-qwen-32b", .deepseek),
@@ -596,32 +598,32 @@ enum RegressionScenarios {
             defer { defaults.removePersistentDomain(forName: suite) }
             let service = RegressionService(), repository = RegressionRepository(), clock = RegressionClock()
             let store = UsageStore(service: service, repository: repository, defaults: defaults, now: { clock.now }, reloadWidget: {})
-            try requireRegression(store.updateMode == .claudeOnly, "New installs must default to Claude only")
+            try requireRegression(store.updateMode == .allAgents, "New installs must default to all agents")
             await store.refresh(); await store.waitForHistoryBackfill()
-            store.updateMode = .allAgents
+            store.updateMode = .claudeOnly
             try requireRegression(store.snapshot == nil && store.history == nil && store.todaySnapshot == nil, "Mode switch left old data visible")
             await store.selectPeriod(); await store.waitForHistoryBackfill()
             let allRequests = await service.modes
-            try requireRegression(allRequests == Array(repeating: .claudeOnly, count: 7) + Array(repeating: .allAgents, count: 7), "Selected mode was not used for today and history")
+            try requireRegression(allRequests == Array(repeating: .allAgents, count: 7) + Array(repeating: .claudeOnly, count: 7), "Selected mode was not used for today and history")
             let history = await repository.readHistory(), status = await repository.readStatus()
-            try requireRegression(history?.context.updateMode == .allAgents && status?.dataContext?.updateMode == .allAgents && store.todaySnapshot?.totals.cost == 11, "Widget/history context did not follow mode")
+            try requireRegression(history?.context.updateMode == .claudeOnly && status?.dataContext?.updateMode == .claudeOnly && store.todaySnapshot?.totals.cost == 1, "Widget/history context did not follow mode")
             let restarted = UsageStore(service: service, repository: repository, defaults: defaults, now: { clock.now }, reloadWidget: {})
-            try requireRegression(restarted.updateMode == .allAgents, "Mode preference was not persisted")
-            store.sourceFilter = "codex"; store.selectedSessionID = "old-selection"
-            store.updateMode = .claudeOnly
+            try requireRegression(restarted.updateMode == .claudeOnly, "Mode preference was not persisted")
+            store.sourceFilter = "claude"; store.selectedSessionID = "old-selection"
+            store.updateMode = .allAgents
             try requireRegression(store.sourceFilter.isEmpty && store.selectedSessionID == nil && store.previousSnapshot == nil, "Old source filter or selection survived mode change")
             await store.selectPeriod(); await store.waitForHistoryBackfill()
-            try requireRegression(store.todaySnapshot?.totals.cost == 1 && store.history?.days.allSatisfy { $0.usage.cost == 1 } == true, "All-agent amounts leaked into Claude history")
+            try requireRegression(store.todaySnapshot?.totals.cost == 11 && store.history?.days.allSatisfy { $0.usage.cost == 11 } == true, "Claude-only amounts leaked into all-agent history")
         }
         await check("Update mode: legacy cache and cache from another mode are not restored") {
             let legacy = try JSONDecoder().decode(UsageDataContext.self, from: Data(#"{"timezone":"UTC","customPath":""}"#.utf8))
-            try requireRegression(legacy.updateMode == nil && legacy != UsageDataContext(timezone: "UTC", customPath: ""), "Legacy unified cache was reinterpreted as corrected Claude data")
+            try requireRegression(legacy.updateMode == nil && legacy != UsageDataContext(timezone: "UTC", customPath: ""), "Legacy unified cache was reinterpreted as current mode data")
             for mode in UsageUpdateMode.allCases {
                 let context = UsageDataContext(timezone: "UTC", customPath: "", updateMode: mode)
                 let decoded = try JSONDecoder().decode(UsageDataContext.self, from: JSONEncoder().encode(context))
                 try requireRegression(decoded == context, "Mode was lost during cache round-trip")
             }
-            for context in [legacy, UsageDataContext(timezone: "UTC", customPath: "", updateMode: .allAgents)] {
+            for context in [legacy, UsageDataContext(timezone: "UTC", customPath: "", updateMode: .claudeOnly)] {
                 let suite = "LLMUsage.ModeCache.\(UUID().uuidString)"
                 let defaults = UserDefaults(suiteName: suite)!
                 defer { defaults.removePersistentDomain(forName: suite) }
@@ -804,7 +806,7 @@ enum RegressionScenarios {
                 await service.configure(cost: 2, at: clock.now)
                 await store.refresh(); await store.waitForHistoryBackfill()
                 let manualCount = await service.count(past)
-                try requireRegression(store.snapshot?.totals.cost == 2 && manualCount == 2, "Manual refresh reused old historical data")
+                try requireRegression(store.snapshot?.totals.cost == 12 && manualCount == 2, "Manual refresh reused old historical data")
                 await store.selectPeriod()
                 let reusedCount = await service.count(past)
                 try requireRegression(reusedCount == 2, "Fresh historical selection unnecessarily refetched")
@@ -812,7 +814,7 @@ enum RegressionScenarios {
                 await service.configure(cost: 3, at: clock.now)
                 await store.selectPeriod(); await store.waitForHistoryBackfill()
                 let expiredCount = await service.count(past)
-                try requireRegression(store.snapshot?.totals.cost == 3 && expiredCount == 3, "Expired old date stayed cached forever")
+                try requireRegression(store.snapshot?.totals.cost == 13 && expiredCount == 3, "Expired old date stayed cached forever")
                 try requireRegression(store.todaySnapshot?.day != past, "Historical data overwrote widget today")
             }
         }

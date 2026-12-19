@@ -159,7 +159,7 @@ final class UsageStore: ObservableObject {
         refreshIntervals = intervals
         schedule = RefreshSchedule(intervals: intervals)
         isDemo = demo
-        updateMode = demo ? .allAgents : UsageUpdateMode(rawValue: defaults.string(forKey: "updateMode") ?? "") ?? .claudeOnly
+        updateMode = demo ? .allAgents : UsageUpdateMode(rawValue: defaults.string(forKey: "updateMode") ?? "") ?? .allAgents
         interfaceLanguage = InterfaceLanguage(rawValue: defaults.string(forKey: "interfaceLanguage") ?? "") ?? .system
         customPath = defaults.string(forKey: "customPath") ?? ""
         let savedZone = defaults.string(forKey: "timezone") ?? "UTC"
@@ -655,7 +655,7 @@ final class UsageStore: ObservableObject {
         refreshIdentity = identity
         let watchdogCycle = PerformanceWatchdog.shared.beginRefresh(
             refreshMode: refreshMode.rawValue,
-            updateMode: (context.updateMode ?? .claudeOnly).rawValue,
+            updateMode: (context.updateMode ?? .allAgents).rawValue,
             reason: String(describing: reason),
             persist: !isDemo && !isManualReview
         )
@@ -679,7 +679,7 @@ final class UsageStore: ObservableObject {
         schedule.prepare(day: today, at: now())
         refreshMode = schedule.mode
         do {
-            var data = try await service.fetch(day: today, customPath: context.customPath, mode: context.updateMode ?? .claudeOnly)
+            var data = try await service.fetch(day: today, customPath: context.customPath, mode: context.updateMode ?? .allAgents)
             try Task.checkCancellation()
             guard revision == generation else { return }
             // A query spanning midnight must not seed today's schedule with
@@ -794,7 +794,7 @@ final class UsageStore: ObservableObject {
         if force || data?.canReuse(for: day, now: now(), liveInterval: refreshInterval) != true {
             historicalRequest += 1
             let request = historicalRequest
-            let fetched = try await service.fetch(day: day, customPath: context.customPath, mode: context.updateMode ?? .claudeOnly)
+            let fetched = try await service.fetch(day: day, customPath: context.customPath, mode: context.updateMode ?? .allAgents)
             try Task.checkCancellation()
             guard revision == generation else { return nil }
             guard request >= acceptedHistoricalRequests[day.cacheKey, default: 0] else { return cache[day.cacheKey] }

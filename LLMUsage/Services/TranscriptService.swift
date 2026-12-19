@@ -85,7 +85,8 @@ struct TranscriptService: Sendable {
         var discoveryIncomplete = false
         var databaseFailure: String?
         let fm = FileManager.default
-        let skipped = Set(["node_modules", ".git", "plugins", "skills", "cache", "debug", "file-history", "backups", "memories", "memory"])
+        let skipped = Set(["node_modules", ".git", "plugins", "skills", "cache", "debug", "file-history", "backups", "memories", "memory", "scratch", "browser_sandbox"])
+        let antigravitySkipped = Set(["steps", "tasks", "chunks", "media", ".user_uploaded"])
         for root in roots where fm.fileExists(atPath: root.path) {
             let scanRoots: [URL]
             switch session.sourceID {
@@ -103,7 +104,10 @@ struct TranscriptService: Sendable {
                     try Task.checkCancellation()
                     let info = try url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
                     if info.isDirectory == true {
-                        if skipped.contains(url.lastPathComponent) { enumerator.skipDescendants() }
+                        if skipped.contains(url.lastPathComponent)
+                            || (session.sourceID == "antigravity" && antigravitySkipped.contains(url.lastPathComponent)) {
+                            enumerator.skipDescendants()
+                        }
                         continue
                     }
                     guard info.isRegularFile == true else { continue }
@@ -186,8 +190,8 @@ struct TranscriptService: Sendable {
         // conversation, never concatenate backups into a misleading mixed timeline.
         let preferred = matched.sorted { lhs, rhs in
             func score(_ url: URL) -> Int {
-                if url.lastPathComponent == "context.jsonl" { return 0 }
-                if url.lastPathComponent == "wire.jsonl" { return 2 }
+                if url.lastPathComponent == "context.jsonl" || url.lastPathComponent == "transcript_full.jsonl" { return 0 }
+                if url.lastPathComponent == "wire.jsonl" || url.lastPathComponent == "transcript.jsonl" { return 2 }
                 if url.path.contains("archived_sessions") { return 3 }
                 return 1
             }
@@ -219,6 +223,8 @@ struct TranscriptService: Sendable {
         if leaf.count >= 36, UUID(uuidString: String(leaf.suffix(36))) != nil,
            stem.hasSuffix(String(leaf.suffix(36))) { return true }
         if url.deletingLastPathComponent().lastPathComponent == leaf { return true }
+        if !leaf.isEmpty, ["transcript_full.jsonl", "transcript.jsonl"].contains(url.lastPathComponent),
+           url.path.contains("/" + leaf + "/.system_generated/logs/") { return true }
         if !leaf.isEmpty, url.path.contains("/" + leaf + "/subagents/") { return true }
         if id.contains("/"), url.path.contains("/" + id + "/") { return true }
         return false
@@ -241,6 +247,14 @@ struct TranscriptService: Sendable {
         }
         if source == "codex", stem.count >= 36, let rolloutUUID = UUID(uuidString: String(stem.suffix(36))) {
             return rolloutUUID != targetUUID
+        }
+        if source == "antigravity" {
+            let logs = url.deletingLastPathComponent()
+            if logs.lastPathComponent == "logs",
+               logs.deletingLastPathComponent().lastPathComponent == ".system_generated",
+               let ownerUUID = UUID(uuidString: logs.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent) {
+                return ownerUUID != targetUUID
+            }
         }
         return false
     }

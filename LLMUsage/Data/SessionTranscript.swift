@@ -427,6 +427,7 @@ struct TranscriptDecoder {
     private struct ToolKey: Hashable { var origin: String?; var id: String }
     private var pendingTools: [ToolKey: Int] = [:]
     private var ambiguousTools: Set<ToolKey> = []
+    private var antigravityPendingTools: [String] = []
     private var codexFallbacks: [(String, TranscriptEvent)] = []
     private var codexMessages: [String: [Int]] = [:]
     private var serial = 0
@@ -529,6 +530,68 @@ struct TranscriptDecoder {
                 return
             }
             decodeMessage(message, raw: raw, timestamp: timestamp)
+            return
+        }
+        if source == "antigravity",
+           ["USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "SYSTEM_MESSAGE", "ERROR_MESSAGE", "CHECKPOINT"].contains(type) {
+            switch type {
+            case "USER_INPUT":
+                antigravityPendingTools.removeAll()
+                var body = TranscriptJSON.content(record["content"])
+                if let media = record["media"] as? [Any], !media.isEmpty {
+                    let label = L10n.text("Изображение")
+                    let note = L10n.text("[\(label) — данные в исходной записи]")
+                    body += (body.isEmpty ? "" : "\n\n") + note
+                }
+                if !body.isEmpty {
+                    events.append(make(.user, text: body, raw: raw, timestamp: timestamp))
+                } else {
+                    addContext(L10n.text("Служебное событие"), raw: raw, timestamp: timestamp)
+                }
+            case "PLANNER_RESPONSE":
+                antigravityPendingTools.removeAll()
+                let thinking = (record["thinking"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let content = TranscriptJSON.content(record["content"])
+                let toolCalls = record["tool_calls"] as? [[String: Any]] ?? []
+                let errorText = (record["error"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !thinking.isEmpty {
+                    addContext(L10n.text("Дополнительный контекст"), raw: raw, timestamp: timestamp)
+                }
+                if !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    var event = make(.assistant, text: content, raw: raw, timestamp: timestamp)
+                    event.model = record["model"] as? String
+                    events.append(event)
+                }
+                for call in toolCalls {
+                    let callID = "ag-tool-\(serial + 1)"
+                    antigravityPendingTools.append(callID)
+                    tool(name: call["name"] as? String, callID: callID, input: call["args"], raw: raw, timestamp: timestamp)
+                }
+                if !errorText.isEmpty {
+                    var event = make(.context, text: errorText, raw: raw, timestamp: timestamp)
+                    event.title = L10n.text("Служебная запись")
+                    event.isError = true
+                    events.append(event)
+                }
+                if thinking.isEmpty && content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && toolCalls.isEmpty && errorText.isEmpty {
+                    addContext(L10n.text("Служебное событие"), raw: raw, timestamp: timestamp)
+                }
+            case "GENERIC":
+                let callID = antigravityPendingTools.isEmpty ? nil : antigravityPendingTools.removeFirst()
+                let exitCode = (record["exit_code"] as? NSNumber)?.intValue
+                let failed = (record["status"] as? String == "ERROR")
+                    || ((record["error"] as? String)?.isEmpty == false)
+                    || (exitCode != nil && exitCode != 0)
+                result(callID: callID, value: record["content"] ?? record["error"], failed: failed, raw: raw, timestamp: timestamp)
+            case "ERROR_MESSAGE":
+                var event = make(.context, text: TranscriptJSON.content(record["error"] ?? record["content"]), raw: raw, timestamp: timestamp)
+                event.title = L10n.text("Служебная запись")
+                event.isError = true
+                events.append(event)
+            default:
+                addContext(type == "SYSTEM_MESSAGE" ? L10n.text("Инструкции и контекст") : L10n.text("Служебное событие"),
+                           raw: raw, timestamp: timestamp)
+            }
             return
         }
         let nested = TranscriptJSON.object(record["message"])

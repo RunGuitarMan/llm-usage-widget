@@ -1,3 +1,708 @@
+--- a/rust/adapters/antigravity/src/parser.rs
++++ b/rust/adapters/antigravity/src/parser.rs
+@@ -169,18 +169,42 @@
+     let trajectory_timestamp = read_trajectory_timestamp(&connection, path)?;
+     let generation_rows = read_generation_rows(&connection, path)?;
+     let step_rows = read_step_rows(&connection, path)?;
+-    let generation_model = generation_rows.iter().rev().find_map(|(_, metadata)| {
+-        metadata
+-            .model
+-            .as_deref()
+-            .and_then(normalize_antigravity_model)
+-            .or_else(|| {
++    let known_models_by_id = build_known_models_by_id(&generation_rows, &step_rows);
++    let generation_model = generation_rows
++        .iter()
++        .rev()
++        .find_map(|(_, metadata)| {
++            metadata
++                .model
++                .as_deref()
++                .and_then(non_placeholder_model)
++                .or_else(|| {
++                    metadata
++                        .model_id
++                        .and_then(|id| resolve_known_model_id(id, &known_models_by_id))
++                })
++                .or_else(|| {
++                    metadata
++                        .usage
++                        .as_ref()
++                        .and_then(|usage| usage.model_id)
++                        .and_then(|id| resolve_known_model_id(id, &known_models_by_id))
++                })
++        })
++        .or_else(|| {
++            generation_rows.iter().rev().find_map(|(_, metadata)| {
+                 metadata
+-                    .model_id
+-                    .map(model_name_from_id)
+-                    .and_then(|model| normalize_antigravity_model(&model))
++                    .model
++                    .as_deref()
++                    .and_then(normalize_antigravity_model)
++                    .or_else(|| {
++                        metadata
++                            .model_id
++                            .map(model_name_from_id)
++                            .and_then(|model| normalize_antigravity_model(&model))
++                    })
+             })
+-    });
++        });
+ 
+     let mut events = Vec::new();
+     let mut identity_timestamps = HashMap::new();
+@@ -188,7 +212,31 @@
+         let model = metadata
+             .model
+             .as_deref()
+-            .and_then(normalize_antigravity_model)
++            .and_then(non_placeholder_model)
++            .or_else(|| {
++                metadata
++                    .model_id
++                    .and_then(|id| resolve_known_model_id(id, &known_models_by_id))
++            })
++            .or_else(|| {
++                metadata
++                    .usage
++                    .as_ref()
++                    .and_then(|usage| usage.model_id)
++                    .and_then(|id| resolve_known_model_id(id, &known_models_by_id))
++            })
++            .or_else(|| {
++                generation_model
++                    .as_deref()
++                    .filter(|model| !is_placeholder_model(model))
++                    .map(ToString::to_string)
++            })
++            .or_else(|| {
++                metadata
++                    .model
++                    .as_deref()
++                    .and_then(normalize_antigravity_model)
++            })
+             .or_else(|| {
+                 metadata
+                     .model_id
+@@ -204,6 +252,7 @@
+                 usage,
+                 EventContext {
+                     model: model.as_deref(),
++                    known_models_by_id: &known_models_by_id,
+                     provider: metadata.provider,
+                     timestamp,
+                     trajectory_timestamp,
+@@ -219,6 +268,7 @@
+                 usage,
+                 EventContext {
+                     model: model.as_deref(),
++                    known_models_by_id: &known_models_by_id,
+                     provider: metadata.provider,
+                     timestamp,
+                     trajectory_timestamp,
+@@ -229,12 +279,36 @@
+         }
+     }
+ 
+-    let mut current_model = None;
++    let mut current_model: Option<String> = None;
+     for (_idx, metadata) in generation_rows {
+         let row_model = metadata
+             .model
+             .as_deref()
+-            .and_then(normalize_antigravity_model)
++            .and_then(non_placeholder_model)
++            .or_else(|| {
++                metadata
++                    .model_id
++                    .and_then(|id| resolve_known_model_id(id, &known_models_by_id))
++            })
++            .or_else(|| {
++                metadata.usage.as_ref().and_then(|usage| {
++                    usage
++                        .model_id
++                        .and_then(|id| resolve_known_model_id(id, &known_models_by_id))
++                })
++            })
++            .or_else(|| {
++                current_model
++                    .as_deref()
++                    .filter(|model| !is_placeholder_model(model))
++                    .map(ToString::to_string)
++            })
++            .or_else(|| {
++                metadata
++                    .model
++                    .as_deref()
++                    .and_then(normalize_antigravity_model)
++            })
+             .or_else(|| {
+                 metadata
+                     .model_id
+@@ -260,6 +334,7 @@
+                 usage,
+                 EventContext {
+                     model: model.as_deref(),
++                    known_models_by_id: &known_models_by_id,
+                     provider: None,
+                     timestamp: metadata.timestamp.map(|timestamp| (timestamp, 3)),
+                     trajectory_timestamp,
+@@ -275,6 +350,7 @@
+                 usage,
+                 EventContext {
+                     model: model.as_deref(),
++                    known_models_by_id: &known_models_by_id,
+                     provider: None,
+                     timestamp: metadata.timestamp.map(|timestamp| (timestamp, 3)),
+                     trajectory_timestamp,
+@@ -477,6 +553,7 @@
+ #[derive(Clone, Copy)]
+ struct EventContext<'a> {
+     model: Option<&'a str>,
++    known_models_by_id: &'a HashMap<u64, String>,
+     provider: Option<u64>,
+     timestamp: Option<(TimestampMs, u8)>,
+     trajectory_timestamp: Option<TimestampMs>,
+@@ -484,6 +561,62 @@
+     session_id: &'a str,
+ }
+ 
++fn build_known_models_by_id(
++    generation_rows: &[(i64, GeneratorMetadata)],
++    step_rows: &[(i64, StepMetadata)],
++) -> HashMap<u64, String> {
++    let mut known = HashMap::new();
++    for (_idx, metadata) in generation_rows {
++        let Some(model) = metadata.model.as_deref().and_then(non_placeholder_model) else {
++            continue;
++        };
++        for id in [
++            metadata.model_id,
++            metadata.usage.as_ref().and_then(|usage| usage.model_id),
++        ]
++        .into_iter()
++        .flatten()
++        {
++            known.insert(id, model.clone());
++        }
++    }
++    for (_idx, metadata) in step_rows {
++        let Some(model) = metadata.model.as_deref().and_then(non_placeholder_model) else {
++            continue;
++        };
++        for id in [
++            metadata.model_id,
++            metadata.usage.as_ref().and_then(|usage| usage.model_id),
++        ]
++        .into_iter()
++        .flatten()
++        {
++            known.entry(id).or_insert_with(|| model.clone());
++        }
++    }
++    known
++}
++
++fn is_placeholder_model(model: &str) -> bool {
++    model == DEFAULT_MODEL
++        || model.starts_with("model_placeholder_m")
++        || model.starts_with("antigravity-model-")
++}
++
++fn non_placeholder_model(raw: &str) -> Option<String> {
++    normalize_antigravity_model(raw).filter(|model| !is_placeholder_model(model))
++}
++
++fn resolve_known_model_id(
++    model_id: u64,
++    known_models_by_id: &HashMap<u64, String>,
++) -> Option<String> {
++    known_models_by_id
++        .get(&model_id)
++        .cloned()
++        .or_else(|| non_placeholder_model(&model_name_from_id(model_id)))
++}
++
+ fn append_usage_event(
+     events: &mut Vec<AntigravityUsageEvent>,
+     identity_timestamps: &mut HashMap<String, (TimestampMs, u8)>,
+@@ -514,11 +647,23 @@
+     let reasoning_tokens = usage
+         .reasoning_tokens
+         .max(total_output_tokens.saturating_sub(output_tokens));
++    let context_model = context.model.and_then(normalize_antigravity_model);
+     let model = usage
+         .model_id
+-        .map(model_name_from_id)
+-        .and_then(|model| normalize_antigravity_model(&model))
+-        .or_else(|| context.model.and_then(normalize_antigravity_model))
++        .and_then(|id| resolve_known_model_id(id, context.known_models_by_id))
++        .or_else(|| {
++            context_model
++                .as_deref()
++                .filter(|model| !is_placeholder_model(model))
++                .map(ToString::to_string)
++        })
++        .or_else(|| {
++            usage
++                .model_id
++                .map(model_name_from_id)
++                .and_then(|model| normalize_antigravity_model(&model))
++        })
++        .or(context_model)
+         .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+     let provider = usage.provider.or(context.provider);
+     let (message_id, message_id_rank) = usage.preferred_message_id();
+@@ -580,7 +725,7 @@
+         .saturating_add(target.cache_creation_tokens)
+         .saturating_add(target.cache_read_tokens)
+         .saturating_add(target.total_output_tokens);
+-    if target.model == DEFAULT_MODEL && duplicate.model != DEFAULT_MODEL {
++    if is_placeholder_model(&target.model) && !is_placeholder_model(&duplicate.model) {
+         target.model = duplicate.model.clone();
+     }
+     if target.provider.is_none() {
+@@ -866,6 +1011,9 @@
+         1071 => "gemini-3.6-flash-high".to_string(),
+         1072 => "gemini-3.6-flash-medium".to_string(),
+         1073 => "gemini-3.6-flash-low".to_string(),
++        1427 => "gemini-4-carbon".to_string(),
++        1526 => "gemini-4-hydrogen".to_string(),
++        1532 | 1534 => "gemini-4-neon".to_string(),
+         1_000.. => format!("model_placeholder_m{}", model_id - 1_000),
+         _ => format!("antigravity-model-{model_id}"),
+     }
+@@ -896,18 +1044,41 @@
+         .find('(')
+         .map_or(lower.as_str(), |index| lower[..index].trim());
+     let normalized = match base {
++        "gemini 4 neon" | "gemini neon" | "gemini-neon" => "gemini-4-neon",
++        "gemini 4 carbon" | "gemini carbon" | "gemini-carbon" => "gemini-4-carbon",
++        "gemini 4 hydrogen" | "gemini hydrogen" | "gemini-hydrogen" => "gemini-4-hydrogen",
++        "gemini 4 helium"
++        | "gemini helium"
++        | "gemini-4-helium"
++        | "gemini-4-helium-eap" => "gemini-helium",
++        "gemini 4 argon" | "gemini argon" | "gemini-argon" => "gemini-4-argon",
+         "gemini 3.8 flash" | "gemini 3.8 flash thinking" => "gemini-3.8-flash",
+         "gemini 3.7 flash" | "gemini 3.7 flash thinking" => "gemini-3.7-flash",
+         "gemini 3.7 pro" | "gemini 3.7 pro thinking" => "gemini-3.7-pro",
+-        "gemini 3.6 flash" | "gemini 3 flash" => "gemini-3.6-flash",
++        "gemini 3.6 flash" | "gemini 3 flash" | "gemini 3 flash thinking" => "gemini-3.6-flash",
+         "gemini 3.6 pro" => "gemini-3.6-pro",
++        "gemini 3.5 flash" | "gemini 3.5 flash thinking" => "gemini-3.5-flash",
++        "gemini 3.5 flash lite" => "gemini-3.5-flash-lite",
++        "gemini 3.1 pro"
++        | "gemini 3.1 pro thinking"
++        | "gemini-3-1-pro"
++        | "gemini-3-1-pro-high"
++        | "gemini-3-1-pro-low" => "gemini-3.1-pro",
++        "gemini 3.1 flash lite" => "gemini-3.1-flash-lite",
++        "gemini 3.1 flash image" => "gemini-3.1-flash-image",
++        "gemini 3.1 ultra" => "gemini-3.1-ultra",
+         "gemini 3 pro" | "gemini 3 pro thinking" => "gemini-3-pro",
++        "gemini 3 pro image" => "gemini-3-pro-image",
+         "gemini 2.5 flash" => "gemini-2.5-flash",
++        "gemini 2.5 flash lite" => "gemini-2.5-flash-lite",
+         "gemini 2.5 pro" => "gemini-2.5-pro",
+         "gemini 2.0 flash" | "gemini 2 flash" => "gemini-2.0-flash",
+         "gemini 2.0 pro" => "gemini-2.0-pro",
+         "gemini 1.5 flash" => "gemini-1.5-flash",
+         "gemini 1.5 pro" => "gemini-1.5-pro",
++        "model_placeholder_m427" => "gemini-4-carbon",
++        "model_placeholder_m526" => "gemini-4-hydrogen",
++        "model_placeholder_m532" | "model_placeholder_m534" => "gemini-4-neon",
+         "model_placeholder_m318" => "gemini-3.8-flash-high",
+         "model_placeholder_m319" => "gemini-3.8-flash-medium",
+         "model_placeholder_m320" => "gemini-3.8-flash-low",
+@@ -939,6 +1110,23 @@
+         "gemini-3.5-flash-low" => "gemini-3.5-flash-medium",
+         "gemini-3.1-pro-high" | "gemini-3.1-pro-low" => "gemini-3.1-pro",
+         "gemini-3-pro-high" | "gemini-3-pro-low" => "gemini-3-pro",
++        "claude opus 5.5"
++        | "claude 5.5 opus"
++        | "claude-opus-5.5"
++        | "claude-5.5-opus" => "claude-opus-5-5",
++        "claude sonnet 5.5"
++        | "claude 5.5 sonnet"
++        | "claude-sonnet-5.5"
++        | "claude-5.5-sonnet" => "claude-sonnet-5-5",
++        "claude haiku 5.5"
++        | "claude 5.5 haiku"
++        | "claude-haiku-5.5"
++        | "claude-5.5-haiku" => "claude-haiku-5-5",
++        "claude opus 4.6" | "claude 4.6 opus" | "claude-4.6-opus" => "claude-opus-4-6",
++        "claude sonnet 4.6" | "claude 4.6 sonnet" | "claude-4.6-sonnet" => "claude-sonnet-4-6",
++        "claude opus 4.5" | "claude 4.5 opus" | "claude-4.5-opus" => "claude-opus-4-5",
++        "claude sonnet 4.5" | "claude 4.5 sonnet" | "claude-4.5-sonnet" => "claude-sonnet-4-5",
++        "claude haiku 4.5" | "claude 4.5 haiku" | "claude-4.5-haiku" => "claude-haiku-4-5",
+         "claude 3.7 sonnet" | "claude 3.7 sonnet thinking" => "claude-3-7-sonnet",
+         "claude 3.5 sonnet" => "claude-3-5-sonnet",
+         "claude 3.5 haiku" => "claude-3-5-haiku",
+@@ -1031,30 +1219,43 @@
+     match mode {
+         CostMode::Display => 0.0,
+         CostMode::Auto | CostMode::Calculate => {
+-            let exact_lookup = gemini_flash_pricing_alias(model).is_some();
+-            if exact_lookup {
+-                model_candidates(model, provider)
+-                    .into_iter()
+-                    .find_map(|candidate| find_exact_pricing_with_alias(pricing, &candidate))
+-                    .map(|pricing| calculate_cost_from_pricing(usage, pricing))
+-                    .unwrap_or(0.0)
+-            } else {
+-                model_candidates(model, provider)
+-                    .into_iter()
+-                    .find_map(|candidate| {
+-                        pricing.find(&candidate).map(|_| {
+-                            calculate_cost_for_usage_at(
+-                                Some(&candidate),
+-                                usage,
+-                                None,
+-                                Some(timestamp),
+-                                CostMode::Calculate,
+-                                Some(pricing),
+-                            )
+-                        })
+-                    })
+-                    .unwrap_or(0.0)
++            let candidates = model_candidates(model, provider);
++            if let Some((candidate, exact_pricing)) =
++                candidates.iter().find_map(|candidate| {
++                    find_exact_pricing_with_alias(pricing, candidate)
++                        .map(|found| (candidate.as_str(), found))
++                })
++            {
++                if crate::has_time_dependent_pricing(candidate) {
++                    return calculate_cost_for_usage_at(
++                        Some(candidate),
++                        usage,
++                        None,
++                        Some(timestamp),
++                        CostMode::Calculate,
++                        Some(pricing),
++                    );
++                }
++                return calculate_cost_from_pricing(usage, exact_pricing);
+             }
++            if is_strict_flash_effort_variant(model) {
++                return 0.0;
++            }
++            candidates
++                .into_iter()
++                .find_map(|candidate| {
++                    pricing.find(&candidate).map(|_| {
++                        calculate_cost_for_usage_at(
++                            Some(&candidate),
++                            usage,
++                            None,
++                            Some(timestamp),
++                            CostMode::Calculate,
++                            Some(pricing),
++                        )
++                    })
++                })
++                .unwrap_or(0.0)
+         }
+     }
+ }
+@@ -1077,17 +1278,19 @@
+     if total_tokens == 0 {
+         return None;
+     }
+-    let exact_lookup = gemini_flash_pricing_alias(model).is_some();
+-    model_candidates(model, provider)
+-        .into_iter()
+-        .all(|candidate| {
+-            if exact_lookup {
+-                find_exact_pricing_with_alias(pricing, &candidate).is_none()
+-            } else {
+-                pricing.find(&candidate).is_none()
+-            }
+-        })
+-        .then(|| crate::model_aliases::resolve_model_name(model).into_owned())
++    let candidates = model_candidates(model, provider);
++    if candidates
++        .iter()
++        .any(|candidate| find_exact_pricing_with_alias(pricing, candidate).is_some())
++    {
++        return None;
++    }
++    let strict_lookup = is_strict_flash_effort_variant(model);
++    (strict_lookup
++        || candidates
++            .into_iter()
++            .all(|candidate| pricing.find(&candidate).is_none()))
++    .then(|| crate::model_aliases::resolve_model_name(model).into_owned())
+ }
+ 
+ fn find_exact_pricing_with_alias(pricing: &PricingMap, model: &str) -> Option<Pricing> {
+@@ -1099,8 +1302,61 @@
+     })
+ }
+ 
+-fn gemini_flash_pricing_alias(model: &str) -> Option<&'static str> {
++fn is_strict_flash_effort_variant(model: &str) -> bool {
++    matches!(
++        model,
++        "gemini-3.8-flash-high"
++            | "gemini-3.8-flash-medium"
++            | "gemini-3.8-flash-low"
++            | "gemini-3.7-flash-high"
++            | "gemini-3.7-flash-medium"
++            | "gemini-3.7-flash-low"
++            | "gemini-3.6-flash-high"
++            | "gemini-3.6-flash-medium"
++            | "gemini-3.6-flash-low"
++    )
++}
++
++fn antigravity_pricing_alias(model: &str) -> Option<&'static str> {
+     match model {
++        "gemini-4-neon-xhigh"
++        | "gemini-4-neon-extra"
++        | "gemini-4-neon-high"
++        | "gemini-4-neon-medium"
++        | "gemini-4-neon-low"
++        | "gemini-4-neon-thinking" => Some("gemini-4-neon"),
++        "gemini-4-carbon-xhigh"
++        | "gemini-4-carbon-extra"
++        | "gemini-4-carbon-high"
++        | "gemini-4-carbon-medium"
++        | "gemini-4-carbon-low"
++        | "gemini-4-carbon-thinking" => Some("gemini-4-carbon"),
++        "gemini-4-hydrogen-xhigh"
++        | "gemini-4-hydrogen-extra"
++        | "gemini-4-hydrogen-high"
++        | "gemini-4-hydrogen-medium"
++        | "gemini-4-hydrogen-low"
++        | "gemini-4-hydrogen-thinking" => Some("gemini-4-hydrogen"),
++        "gemini-helium-xhigh"
++        | "gemini-helium-extra"
++        | "gemini-helium-high"
++        | "gemini-helium-medium"
++        | "gemini-helium-low"
++        | "gemini-helium-thinking"
++        | "gemini-4-helium"
++        | "gemini-4-helium-eap"
++        | "gemini-4-helium-xhigh"
++        | "gemini-4-helium-extra"
++        | "gemini-4-helium-high"
++        | "gemini-4-helium-medium"
++        | "gemini-4-helium-low"
++        | "gemini-4-helium-thinking" => Some("gemini-helium"),
++        "gemini-4-argon-xhigh"
++        | "gemini-4-argon-extra"
++        | "gemini-4-argon-high"
++        | "gemini-4-argon-medium"
++        | "gemini-4-argon-low"
++        | "gemini-4-argon-thinking" => Some("gemini-4-argon"),
+         "gemini-3.8-flash-high" | "gemini-3.8-flash-medium" | "gemini-3.8-flash-low" => {
+             Some("gemini-3.8-flash")
+         }
+@@ -1110,13 +1366,41 @@
+         "gemini-3.6-flash-high" | "gemini-3.6-flash-medium" | "gemini-3.6-flash-low" => {
+             Some("gemini-3.6-flash")
+         }
++        "gemini-3.5-flash-high"
++        | "gemini-3.5-flash-medium"
++        | "gemini-3.5-flash-low"
++        | "gemini-3.5-flash-extra-low"
++        | "gemini-3.5-flash-thinking" => Some("gemini-3.5-flash"),
++        "gemini-3.1-pro"
++        | "gemini-3.1-pro-high"
++        | "gemini-3.1-pro-medium"
++        | "gemini-3.1-pro-low"
++        | "gemini-3.1-pro-thinking" => Some("gemini-3.1-pro-preview"),
++        "gemini-3-pro"
++        | "gemini-3-pro-high"
++        | "gemini-3-pro-medium"
++        | "gemini-3-pro-low"
++        | "gemini-3-pro-thinking" => Some("gemini-3-pro-preview"),
++        "gemini-2.5-flash-thinking" => Some("gemini-2.5-flash"),
++        "claude-opus-5-5-max"
++        | "claude-opus-5-5-xhigh"
++        | "claude-opus-5-5-high"
++        | "claude-opus-5-5-medium"
++        | "claude-opus-5-5-low"
++        | "claude-opus-5-5-thinking" => Some("claude-opus-5-5"),
++        "claude-sonnet-5-5-max"
++        | "claude-sonnet-5-5-xhigh"
++        | "claude-sonnet-5-5-high"
++        | "claude-sonnet-5-5-medium"
++        | "claude-sonnet-5-5-low"
++        | "claude-sonnet-5-5-thinking" => Some("claude-sonnet-5-5"),
+         _ => None,
+     }
+ }
+ 
+ fn model_candidates(model: &str, provider: Option<u64>) -> Vec<String> {
+     let mut models = vec![model];
+-    models.extend(gemini_flash_pricing_alias(model));
++    models.extend(antigravity_pricing_alias(model));
+ 
+     let use_google_prefixes = matches!(
+         provider,
+@@ -1754,5 +2038,157 @@
+ 
+         assert!((cost_at("2026-08-17T01:00:00Z") - 0.44).abs() < 1e-12);
+         assert!((cost_at("2026-08-17T12:00:00Z") - 0.22).abs() < 1e-12);
++    }
++
++    #[test]
++    fn placeholder_model_ids_never_override_explicit_or_learned_models() {
++        let dir = std::env::temp_dir().join(format!(
++            "ccusage-antigravity-placeholder-{}",
++            std::process::id()
++        ));
++        let db_path = dir.join("session.db");
++        let _ = std::fs::remove_dir_all(&dir);
++
++        let carbon_usage = UsageFixture {
++            model_id: Some(1427),
++            input_tokens: 1_000,
++            total_output_tokens: 200,
++            visible_output_tokens: 150,
++            reasoning_tokens: 50,
++            cache_read_tokens: 10_000,
++            provider: Some(API_PROVIDER_GOOGLE_GEMINI),
++            response_id: Some("resp-carbon"),
++            ..UsageFixture::default()
++        };
++        let future_usage = UsageFixture {
++            model_id: Some(1999),
++            input_tokens: 500,
++            total_output_tokens: 100,
++            visible_output_tokens: 100,
++            provider: Some(API_PROVIDER_GOOGLE_GEMINI),
++            response_id: Some("resp-future"),
++            ..UsageFixture::default()
++        };
++        super::test_support::create_database(
++            &db_path,
++            &[
++                (
++                    1,
++                    super::test_support::metadata_blob(
++                        Some("gemini-4-carbon"),
++                        Some(carbon_usage),
++                        Some((1_797_700_000, 0)),
++                        &[],
++                    ),
++                ),
++                (
++                    2,
++                    super::test_support::metadata_blob(
++                        Some("gemini-5-nova"),
++                        Some(future_usage),
++                        Some((1_797_700_010, 0)),
++                        &[],
++                    ),
++                ),
++            ],
++            &[
++                (
++                    1,
++                    step_metadata_blob(
++                        None,
++                        Some(carbon_usage),
++                        Some((1_797_700_000, 0)),
++                        &[],
++                        Some(API_PROVIDER_GOOGLE_GEMINI),
++                    ),
++                ),
++                (
++                    2,
++                    step_metadata_blob(
++                        None,
++                        Some(future_usage),
++                        Some((1_797_700_010, 0)),
++                        &[],
++                        Some(API_PROVIDER_GOOGLE_GEMINI),
++                    ),
++                ),
++            ],
++            &[],
++        );
++
++        let events = super::parse_sqlite_file(&db_path).unwrap().unwrap();
++        let _ = std::fs::remove_dir_all(&dir);
++        assert!(
++            events
++                .iter()
++                .all(|event| !event.model.starts_with("model_placeholder_m")),
++            "placeholder leaked into events: {:?}",
++            events.iter().map(|e| &e.model).collect::<Vec<_>>()
++        );
++        assert!(events.iter().any(|event| event.model == "gemini-4-carbon"));
++        assert!(events.iter().any(|event| event.model == "gemini-5-nova"));
+     }
++
++    #[test]
++    fn normalizes_gemini_4_and_claude_5_5_display_names_and_prefers_first_party_google_pricing() {
++        for (raw, expected) in [
++            ("Gemini Carbon (High)", "gemini-4-carbon"),
++            ("Gemini 4 Carbon (Medium)", "gemini-4-carbon"),
++            ("Gemini Neon (Low)", "gemini-4-neon"),
++            ("Gemini 4 Neon (High)", "gemini-4-neon"),
++            ("Gemini Hydrogen (Medium)", "gemini-4-hydrogen"),
++            ("Gemini 4 Helium (High)", "gemini-helium"),
++            ("Gemini 4 Argon (High)", "gemini-4-argon"),
++            ("Claude Opus 5.5 (Max)", "claude-opus-5-5"),
++            ("Claude Sonnet 5.5 (Thinking)", "claude-sonnet-5-5"),
++            ("model_placeholder_m427", "gemini-4-carbon"),
++            ("model_placeholder_m526", "gemini-4-hydrogen"),
++            ("model_placeholder_m532", "gemini-4-neon"),
++        ] {
++            assert_eq!(
++                normalize_antigravity_model(raw).as_deref(),
++                Some(expected),
++                "unexpected normalization for {raw}"
++            );
++        }
++
++        let mut pricing = PricingMap::default();
++        assert_eq!(
++            pricing.load_json(
++                r#"{
++                    "databricks/databricks-gemini-4-carbon": {
++                        "input_cost_per_token": 0.000005,
++                        "output_cost_per_token": 0.000025,
++                        "cache_read_input_token_cost": 0.00000025
++                    },
++                    "gemini/gemini-4-carbon": {
++                        "input_cost_per_token": 0.000004,
++                        "output_cost_per_token": 0.00002,
++                        "cache_read_input_token_cost": 0.0000002
++                    }
++                }"#
++            ),
++            2
++        );
++
++        let cost = calculate_antigravity_cost(
++            "gemini-4-carbon",
++            Some(API_PROVIDER_GOOGLE_GEMINI),
++            TokenUsageRaw {
++                input_tokens: 1_000_000,
++                output_tokens: 1_000_000,
++                cache_creation_input_tokens: 0,
++                cache_read_input_tokens: 10_000_000,
++                speed: None,
++                cache_creation: None,
++            },
++            TimestampMs::UNIX_EPOCH,
++            CostMode::Calculate,
++            &pricing,
++        );
++        assert!(
++            (cost - 26.0).abs() < 1e-9,
++            "expected first-party $4 + $20 + $2 = $26, got {cost}"
++        );
++    }
+ }
 --- a/rust/adapters/claude/src/daily.rs
 +++ b/rust/adapters/claude/src/daily.rs
 @@ -14,7 +14,7 @@
@@ -697,6 +1402,221 @@
 +        assert_eq!(retained_usage(rows), 200);
 +    }
 +}
+--- a/rust/adapters/gemini/src/parser.rs
++++ b/rust/adapters/gemini/src/parser.rs
+@@ -5,9 +5,9 @@
+ use serde_json::{Map, Value};
+ 
+ use crate::{
+-    LoadedEntry, PricingMap, Result, TimestampMs, TokenUsageRaw, UsageEntry, UsageMessage,
+-    apply_total_token_fallback, calculate_cost_for_usage_at, cli::CostMode, format_date_tz,
+-    missing_pricing_model_for_candidates, non_empty_json_string,
++    LoadedEntry, Pricing, PricingMap, Result, TimestampMs, TokenUsageRaw, UsageEntry, UsageMessage,
++    apply_total_token_fallback, calculate_cost_for_usage_at, calculate_cost_from_pricing,
++    cli::CostMode, format_date_tz, missing_pricing_model_for_candidates, non_empty_json_string,
+ };
+ use ccusage_adapter_common::jsonl;
+ 
+@@ -503,7 +503,26 @@
+     match mode {
+         CostMode::Display => 0.0,
+         CostMode::Auto | CostMode::Calculate => {
+-            for candidate in model_candidates(model) {
++            let candidates = model_candidates(model);
++            if let Some((candidate, exact_pricing)) =
++                candidates.iter().find_map(|candidate| {
++                    find_exact_pricing_with_alias(pricing, candidate)
++                        .map(|found| (candidate.as_str(), found))
++                })
++            {
++                if crate::has_time_dependent_pricing(candidate) {
++                    return calculate_cost_for_usage_at(
++                        Some(candidate),
++                        usage,
++                        None,
++                        Some(timestamp),
++                        CostMode::Calculate,
++                        Some(pricing),
++                    );
++                }
++                return calculate_cost_from_pricing(usage, exact_pricing);
++            }
++            for candidate in candidates {
+                 if pricing.find(&candidate).is_some() {
+                     return calculate_cost_for_usage_at(
+                         Some(&candidate),
+@@ -529,22 +548,108 @@
+     if mode == CostMode::Display {
+         return None;
+     }
+-    missing_pricing_model_for_candidates(
+-        model,
+-        model_candidates(model),
+-        crate::total_usage_tokens(usage),
+-        Some(pricing),
+-    )
++    let candidates = model_candidates(model);
++    let total_tokens = crate::total_usage_tokens(usage);
++    if total_tokens > 0
++        && candidates
++            .iter()
++            .any(|candidate| find_exact_pricing_with_alias(pricing, candidate).is_some())
++    {
++        return None;
++    }
++    missing_pricing_model_for_candidates(model, candidates, total_tokens, Some(pricing))
++}
++
++fn find_exact_pricing_with_alias(pricing: &PricingMap, model: &str) -> Option<Pricing> {
++    pricing.find_exact_with_fallback(model).or_else(|| {
++        let alias = crate::model_aliases::resolve_model_name(model);
++        (alias.as_ref() != model)
++            .then(|| pricing.find_exact_with_fallback(alias.as_ref()))
++            .flatten()
++    })
++}
++
++fn gemini_pricing_alias(model: &str) -> Option<&'static str> {
++    match model {
++        "gemini-4-neon-xhigh"
++        | "gemini-4-neon-extra"
++        | "gemini-4-neon-high"
++        | "gemini-4-neon-medium"
++        | "gemini-4-neon-low"
++        | "gemini-4-neon-thinking" => Some("gemini-4-neon"),
++        "gemini-4-carbon-xhigh"
++        | "gemini-4-carbon-extra"
++        | "gemini-4-carbon-high"
++        | "gemini-4-carbon-medium"
++        | "gemini-4-carbon-low"
++        | "gemini-4-carbon-thinking" => Some("gemini-4-carbon"),
++        "gemini-4-hydrogen-xhigh"
++        | "gemini-4-hydrogen-extra"
++        | "gemini-4-hydrogen-high"
++        | "gemini-4-hydrogen-medium"
++        | "gemini-4-hydrogen-low"
++        | "gemini-4-hydrogen-thinking" => Some("gemini-4-hydrogen"),
++        "gemini-helium-xhigh"
++        | "gemini-helium-extra"
++        | "gemini-helium-high"
++        | "gemini-helium-medium"
++        | "gemini-helium-low"
++        | "gemini-helium-thinking"
++        | "gemini-4-helium"
++        | "gemini-4-helium-eap"
++        | "gemini-4-helium-xhigh"
++        | "gemini-4-helium-extra"
++        | "gemini-4-helium-high"
++        | "gemini-4-helium-medium"
++        | "gemini-4-helium-low"
++        | "gemini-4-helium-thinking" => Some("gemini-helium"),
++        "gemini-4-argon-xhigh"
++        | "gemini-4-argon-extra"
++        | "gemini-4-argon-high"
++        | "gemini-4-argon-medium"
++        | "gemini-4-argon-low"
++        | "gemini-4-argon-thinking" => Some("gemini-4-argon"),
++        "gemini-3.8-flash-high" | "gemini-3.8-flash-medium" | "gemini-3.8-flash-low" => {
++            Some("gemini-3.8-flash")
++        }
++        "gemini-3.7-flash-high" | "gemini-3.7-flash-medium" | "gemini-3.7-flash-low" => {
++            Some("gemini-3.7-flash")
++        }
++        "gemini-3.6-flash-high" | "gemini-3.6-flash-medium" | "gemini-3.6-flash-low" => {
++            Some("gemini-3.6-flash")
++        }
++        "gemini-3.5-flash-high"
++        | "gemini-3.5-flash-medium"
++        | "gemini-3.5-flash-low"
++        | "gemini-3.5-flash-extra-low"
++        | "gemini-3.5-flash-thinking" => Some("gemini-3.5-flash"),
++        "gemini-3.1-pro"
++        | "gemini-3.1-pro-high"
++        | "gemini-3.1-pro-medium"
++        | "gemini-3.1-pro-low"
++        | "gemini-3.1-pro-thinking" => Some("gemini-3.1-pro-preview"),
++        "gemini-3-pro"
++        | "gemini-3-pro-high"
++        | "gemini-3-pro-medium"
++        | "gemini-3-pro-low"
++        | "gemini-3-pro-thinking" => Some("gemini-3-pro-preview"),
++        "gemini-2.5-flash-thinking" => Some("gemini-2.5-flash"),
++        _ => None,
++    }
+ }
+ 
+ fn model_candidates(model: &str) -> Vec<String> {
+-    let mut candidates = Vec::with_capacity(PROVIDER_PREFIXES.len() + 1);
+-    candidates.extend(
+-        PROVIDER_PREFIXES
+-            .iter()
+-            .map(|prefix| format!("{prefix}/{model}")),
+-    );
+-    candidates.push(model.to_string());
++    let mut models = vec![model];
++    models.extend(gemini_pricing_alias(model));
++    let mut candidates = Vec::with_capacity(models.len() * (PROVIDER_PREFIXES.len() + 1));
++    for model in models {
++        candidates.extend(
++            PROVIDER_PREFIXES
++                .iter()
++                .map(|prefix| format!("{prefix}/{model}")),
++        );
++        candidates.push(model.to_string());
++    }
+     let mut seen = std::collections::HashSet::new();
+     candidates.retain(|candidate| seen.insert(candidate.clone()));
+     candidates
+@@ -593,4 +698,49 @@
+         assert_eq!(numeric.r#type, None);
+         assert!(numeric.stats.is_some());
+     }
++
++    #[test]
++    fn exact_first_party_gemini_key_beats_reseller_fuzzy_match_and_aliases_effort_variants() {
++        let mut pricing = PricingMap::default();
++        assert_eq!(
++            pricing.load_json(
++                r#"{
++                    "perplexity_orchestrator/google/gemini-3.6-flash": {
++                        "input_cost_per_token": 0.0000015,
++                        "output_cost_per_token": 0.0000075
++                    },
++                    "gemini/gemini-3.6-flash": {
++                        "input_cost_per_token": 0.00000075,
++                        "output_cost_per_token": 0.00000375
++                    }
++                }"#
++            ),
++            2
++        );
++        let usage = TokenUsageRaw {
++            input_tokens: 1_000_000,
++            output_tokens: 1_000_000,
++            ..TokenUsageRaw::default()
++        };
++        let cost = calculate_gemini_cost(
++            "gemini-3.6-flash-high",
++            usage,
++            TimestampMs::UNIX_EPOCH,
++            CostMode::Calculate,
++            &pricing,
++        );
++        assert!(
++            (cost - 4.5).abs() < 1e-9,
++            "expected first-party $0.75 + $3.75 = $4.50, got {cost}"
++        );
++        assert!(
++            missing_gemini_pricing(
++                "gemini-3.6-flash-high",
++                usage,
++                CostMode::Calculate,
++                &pricing,
++            )
++            .is_none()
++        );
++    }
+ }
 --- a/rust/crates/ccusage-core/src/cost.rs
 +++ b/rust/crates/ccusage-core/src/cost.rs
 @@ -117,7 +117,7 @@
@@ -735,7 +1655,42 @@
 +}
 --- a/rust/crates/ccusage-core/src/pricing.rs
 +++ b/rust/crates/ccusage-core/src/pricing.rs
-@@ -2545,6 +2545,11 @@
+@@ -2474,6 +2474,34 @@
+         ] {
+             self.context_limits.insert(model.to_string(), 200_000);
+         }
++
++        for (model, input, output, cache_create, cache_read) in [
++            ("gemini/gemini-4-carbon", 4e-6, 20e-6, 5e-6, 0.2e-6),
++            ("gemini/gemini-4-argon", 4e-6, 20e-6, 5e-6, 0.2e-6),
++            ("gemini/gemini-4-neon", 3e-6, 15e-6, 3.75e-6, 0.15e-6),
++            ("gemini/gemini-4-hydrogen", 1.5e-6, 7.5e-6, 1.875e-6, 0.075e-6),
++            ("gemini/gemini-helium", 1.5e-6, 7.5e-6, 1.875e-6, 0.075e-6),
++        ] {
++            self.put_builtin_entry(
++                model.to_string(),
++                Pricing {
++                    input,
++                    output,
++                    cache_create,
++                    cache_read,
++                    cache_read_explicit: true,
++                    cache_create_explicit: true,
++                    input_above_200k: None,
++                    output_above_200k: None,
++                    cache_create_above_200k: None,
++                    cache_read_above_200k: None,
++                    long_context_threshold: None,
++                    fast_multiplier: 1.0,
++                },
++            );
++            self.builtin_context_limits
++                .insert(model.to_string(), 1_048_576);
++        }
+     }
+ }
+ 
+@@ -2545,6 +2573,11 @@
  
  /// Matches pricing keys across provider/model aliases while preserving version boundaries.
  fn pricing_key_matches(candidate: &str, model: &str, normalized_model: &str) -> bool {
@@ -747,7 +1702,7 @@
      if contains_pricing_key(model, candidate) || contains_pricing_key(candidate, model) {
          return true;
      }
-@@ -5884,5 +5889,20 @@
+@@ -5884,5 +5917,46 @@
              // cache_create still scaled since not explicitly provided
              assert!((entry.cache_create - 2.5e-6).abs() < 1e-15);
          }
@@ -767,6 +1722,32 @@
 +        assert_eq!(prices.find("anthropic/claude-sonnet-5.5").unwrap().input, 0.000002);
 +        assert_eq!(prices.find("anthropic/claude-sonnet-5.5:batch").unwrap().input, 0.000001);
      }
++
++    #[test]
++    fn embedded_builtin_prices_gemini_4_models_offline_and_allows_live_override() {
++        let mut prices = PricingMap::load_embedded();
++        let carbon = prices.find_exact("gemini/gemini-4-carbon").unwrap();
++        assert_eq!(carbon.input, 4e-6);
++        assert_eq!(carbon.output, 20e-6);
++        assert_eq!(carbon.cache_read, 0.2e-6);
++
++        let neon = prices.find_exact("gemini/gemini-4-neon").unwrap();
++        assert_eq!(neon.input, 3e-6);
++        assert_eq!(neon.output, 15e-6);
++        assert_eq!(neon.cache_read, 0.15e-6);
++
++        let hydrogen = prices.find_exact("gemini/gemini-4-hydrogen").unwrap();
++        assert_eq!(hydrogen.input, 1.5e-6);
++        let helium = prices.find_exact("gemini/gemini-helium").unwrap();
++        assert_eq!(helium.input, 1.5e-6);
++        let argon = prices.find_exact("gemini/gemini-4-argon").unwrap();
++        assert_eq!(argon.input, 4e-6);
++
++        prices.load_json(
++            r#"{"gemini/gemini-4-carbon":{"input_cost_per_token":0.0000035,"output_cost_per_token":0.0000175,"cache_read_input_token_cost":0.000000175}}"#,
++        );
++        assert_eq!(prices.find_exact("gemini/gemini-4-carbon").unwrap().input, 3.5e-6);
++    }
  }
 --- a/rust/crates/ccusage-core/src/types.rs
 +++ b/rust/crates/ccusage-core/src/types.rs

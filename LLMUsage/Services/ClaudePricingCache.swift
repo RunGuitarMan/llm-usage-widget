@@ -181,7 +181,9 @@ actor ClaudePricingCache: ClaudePricingProviding {
     private static func accepts(_ model: String, includeTranscriptModels: Bool) -> Bool {
         let name = model.lowercased()
         return name.contains("claude") || (includeTranscriptModels &&
-            (name.contains("gpt-") || name.contains("gemini") || name.range(of: #"(?:^|/)o[1-9](?:$|-)"#, options: .regularExpression) != nil))
+            (name.contains("gpt-") || name.contains("gemini") || name.contains("gemma")
+                || name.contains("learnlm") || name.contains("genie")
+                || name.range(of: #"(?:^|/)o[1-9](?:$|-)"#, options: .regularExpression) != nil))
     }
 
     private static func validates(_ prices: ClaudePricingOverrides, includeTranscriptModels: Bool = false) -> Bool {
