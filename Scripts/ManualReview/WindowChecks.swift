@@ -91,6 +91,29 @@ import SwiftUI
                 for width: CGFloat in [680, 900, 680] {
                     try await ReviewCheck.resize(sheet, width: width, height: 640)
                     try ReviewCheck.require(sheet.contentMinSize.width <= 681, "Chat minimum width grew")
+                    if let sheetHost = sheet.contentView {
+                        let segmented = ReviewCheck.views(NSSegmentedControl.self, in: sheetHost)
+                            .filter { !$0.isHiddenOrHasHiddenAncestor && $0.bounds.width > 0 && $0.bounds.height > 0 }
+                        try ReviewCheck.require(!segmented.isEmpty, "Chat header lost segmented controls in \(scenario)")
+                        let frames = segmented.map { $0.convert($0.bounds, to: sheetHost) }
+                        for (idx, control) in segmented.enumerated() {
+                            let rect = frames[idx]
+                            try ReviewCheck.require(
+                                rect.minX >= 18 && rect.maxX <= sheetHost.bounds.width - 18,
+                                "Segmented control escaped chat margins in \(scenario) (\(language.rawValue), \(Int(width))px): \(rect) in \(sheetHost.bounds.width)"
+                            )
+                            try ReviewCheck.require(
+                                control.bounds.width + 1 >= control.fittingSize.width,
+                                "Segmented control clipped below intrinsic width in \(scenario) (\(language.rawValue), \(Int(width))px): \(control.bounds.width) < \(control.fittingSize.width)"
+                            )
+                            for otherIdx in (idx + 1)..<frames.count {
+                                try ReviewCheck.require(
+                                    !rect.insetBy(dx: 0.5, dy: 0.5).intersects(frames[otherIdx].insetBy(dx: 0.5, dy: 0.5)),
+                                    "Segmented controls overlap in \(scenario) (\(language.rawValue), \(Int(width))px): \(rect) vs \(frames[otherIdx])"
+                                )
+                            }
+                        }
+                    }
                 }
             }
             print("PASS Production chat/analytics/tools/error sheets fit 680/900px in \(language.rawValue)")

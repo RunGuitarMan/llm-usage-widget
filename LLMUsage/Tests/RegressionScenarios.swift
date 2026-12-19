@@ -158,6 +158,8 @@ enum RegressionScenarios {
                 ("us.anthropic.claude-opus-4-6-v1:0", .anthropic), ("sonnet-4", .anthropic),
                 ("gpt-6-astra", .openai), ("azure/openai/gpt-5", .openai), ("openai:o3-mini", .openai),
                 ("chatgpt-4o-latest", .openai), ("google/gemini-2.5-pro", .google), ("gemma-3-27b", .google),
+                ("gemini-4-carbon", .google), ("Gemini 4 Neon (High)", .google), ("gemini-helium", .google),
+                ("gemma3:27b", .google), ("gemini/genie-4", .google), ("gemini/learnlm-1.5-pro-experimental", .google),
                 ("GLM-5", .zai), ("glm4.7", .zai), ("zai/glm-5", .zai), ("z.ai:glm-4.5", .zai),
                 (" OpenRouter/z-ai/GLM-5 ", .zai), ("zhipuai/chatglm3-6b", .zai),
                 ("deepseek-chat", .deepseek), ("deepseek/deepseek-r1-distill-qwen-32b", .deepseek),
@@ -596,32 +598,32 @@ enum RegressionScenarios {
             defer { defaults.removePersistentDomain(forName: suite) }
             let service = RegressionService(), repository = RegressionRepository(), clock = RegressionClock()
             let store = UsageStore(service: service, repository: repository, defaults: defaults, now: { clock.now }, reloadWidget: {})
-            try requireRegression(store.updateMode == .claudeOnly, "New installs must default to Claude only")
+            try requireRegression(store.updateMode == .allAgents, "New installs must default to all agents")
             await store.refresh(); await store.waitForHistoryBackfill()
-            store.updateMode = .allAgents
+            store.updateMode = .claudeOnly
             try requireRegression(store.snapshot == nil && store.history == nil && store.todaySnapshot == nil, "Mode switch left old data visible")
             await store.selectPeriod(); await store.waitForHistoryBackfill()
             let allRequests = await service.modes
-            try requireRegression(allRequests == Array(repeating: .claudeOnly, count: 7) + Array(repeating: .allAgents, count: 7), "Selected mode was not used for today and history")
+            try requireRegression(allRequests == Array(repeating: .allAgents, count: 7) + Array(repeating: .claudeOnly, count: 7), "Selected mode was not used for today and history")
             let history = await repository.readHistory(), status = await repository.readStatus()
-            try requireRegression(history?.context.updateMode == .allAgents && status?.dataContext?.updateMode == .allAgents && store.todaySnapshot?.totals.cost == 11, "Widget/history context did not follow mode")
+            try requireRegression(history?.context.updateMode == .claudeOnly && status?.dataContext?.updateMode == .claudeOnly && store.todaySnapshot?.totals.cost == 1, "Widget/history context did not follow mode")
             let restarted = UsageStore(service: service, repository: repository, defaults: defaults, now: { clock.now }, reloadWidget: {})
-            try requireRegression(restarted.updateMode == .allAgents, "Mode preference was not persisted")
-            store.sourceFilter = "codex"; store.selectedSessionID = "old-selection"
-            store.updateMode = .claudeOnly
+            try requireRegression(restarted.updateMode == .claudeOnly, "Mode preference was not persisted")
+            store.sourceFilter = "claude"; store.selectedSessionID = "old-selection"
+            store.updateMode = .allAgents
             try requireRegression(store.sourceFilter.isEmpty && store.selectedSessionID == nil && store.previousSnapshot == nil, "Old source filter or selection survived mode change")
             await store.selectPeriod(); await store.waitForHistoryBackfill()
-            try requireRegression(store.todaySnapshot?.totals.cost == 1 && store.history?.days.allSatisfy { $0.usage.cost == 1 } == true, "All-agent amounts leaked into Claude history")
+            try requireRegression(store.todaySnapshot?.totals.cost == 11 && store.history?.days.allSatisfy { $0.usage.cost == 11 } == true, "Claude-only amounts leaked into all-agent history")
         }
         await check("Update mode: legacy cache and cache from another mode are not restored") {
             let legacy = try JSONDecoder().decode(UsageDataContext.self, from: Data(#"{"timezone":"UTC","customPath":""}"#.utf8))
-            try requireRegression(legacy.updateMode == nil && legacy != UsageDataContext(timezone: "UTC", customPath: ""), "Legacy unified cache was reinterpreted as corrected Claude data")
+            try requireRegression(legacy.updateMode == nil && legacy != UsageDataContext(timezone: "UTC", customPath: ""), "Legacy unified cache was reinterpreted as current mode data")
             for mode in UsageUpdateMode.allCases {
                 let context = UsageDataContext(timezone: "UTC", customPath: "", updateMode: mode)
                 let decoded = try JSONDecoder().decode(UsageDataContext.self, from: JSONEncoder().encode(context))
                 try requireRegression(decoded == context, "Mode was lost during cache round-trip")
             }
-            for context in [legacy, UsageDataContext(timezone: "UTC", customPath: "", updateMode: .allAgents)] {
+            for context in [legacy, UsageDataContext(timezone: "UTC", customPath: "", updateMode: .claudeOnly)] {
                 let suite = "LLMUsage.ModeCache.\(UUID().uuidString)"
                 let defaults = UserDefaults(suiteName: suite)!
                 defer { defaults.removePersistentDomain(forName: suite) }
@@ -804,7 +806,7 @@ enum RegressionScenarios {
                 await service.configure(cost: 2, at: clock.now)
                 await store.refresh(); await store.waitForHistoryBackfill()
                 let manualCount = await service.count(past)
-                try requireRegression(store.snapshot?.totals.cost == 2 && manualCount == 2, "Manual refresh reused old historical data")
+                try requireRegression(store.snapshot?.totals.cost == 12 && manualCount == 2, "Manual refresh reused old historical data")
                 await store.selectPeriod()
                 let reusedCount = await service.count(past)
                 try requireRegression(reusedCount == 2, "Fresh historical selection unnecessarily refetched")
@@ -812,7 +814,7 @@ enum RegressionScenarios {
                 await service.configure(cost: 3, at: clock.now)
                 await store.selectPeriod(); await store.waitForHistoryBackfill()
                 let expiredCount = await service.count(past)
-                try requireRegression(store.snapshot?.totals.cost == 3 && expiredCount == 3, "Expired old date stayed cached forever")
+                try requireRegression(store.snapshot?.totals.cost == 13 && expiredCount == 3, "Expired old date stayed cached forever")
                 try requireRegression(store.todaySnapshot?.day != past, "Historical data overwrote widget today")
             }
         }
@@ -1250,6 +1252,68 @@ private actor AuditService: CCUsageServing {
             let transcript = try TranscriptUsageScenarios.decode("claude", text)
             try requireRegression(transcript.requests.count == 1 && transcript.requests[0].usage.total == 190,
                                   "A single message was billed once for each streamed record")
+        }
+        await check("Performance: FastISO8601, CoW session search equality and privacy-safe PerformanceWatchdog") {
+            for sample in [
+                "2026-10-07T23:59:59.999999Z",
+                "2024-02-29T00:00:00Z",
+                "2026-12-19T21:18:50+03:00",
+                "2026-03-08T01:30:00.125-05:00",
+                "1969-12-31T23:59:59.500000Z"
+            ] {
+                let parsed = FastISO8601.parse(sample)
+                let expected = try Date.ISO8601FormatStyle(includingFractionalSeconds: sample.contains(".")).parse(sample)
+                try requireRegression(parsed != nil && abs(parsed!.timeIntervalSince1970 - expected.timeIntervalSince1970) < 1e-6,
+                                      "FastISO8601 diverged on \(sample)")
+            }
+            let edge = FastISO8601.parse("2026-10-07T23:59:59.999999Z")!
+            try requireRegression(FastISO8601.formatMicrosUTC(edge) == "2026-10-07T23:59:59.999999Z",
+                                  "Microsecond UTC formatter changed day boundary")
+
+            let sharedSessions = SampleData.multiSourceSnapshot().sessions
+            let reqA = SessionSearchRequest(sessions: sharedSessions, query: "claude")
+            let reqB = SessionSearchRequest(sessions: sharedSessions, query: "claude")
+            var distinctCopy = Array(sharedSessions)
+            let reqC = SessionSearchRequest(sessions: distinctCopy, query: "claude")
+            distinctCopy[0].usage.cost += 1
+            let reqD = SessionSearchRequest(sessions: distinctCopy, query: "claude")
+            try requireRegression(reqA == reqB && reqA == reqC && reqA != reqD,
+                                  "SessionSearchRequest CoW fast-path broke value equality")
+
+            let directory = PricingScenarios.directory()
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let watchdogFile = directory.appendingPathComponent("watchdog.json")
+            let watchdog = PerformanceWatchdog(
+                persistenceURL: watchdogFile,
+                thresholds: .init(slowRefreshMS: 5, highCPUMS: 100_000, highMemoryMB: 100_000, mainThreadHitchMS: 50),
+                maxRecentSamples: 4,
+                maxAnomalies: 2
+            )
+            let canary = "/Users/private-secret-user/confidential-project/LLM Usage"
+            for i in 0..<6 {
+                let cycle = watchdog.beginRefresh(refreshMode: "fast", updateMode: "allAgents", reason: "automatic", persist: false)
+                watchdog.recordSubprocess(durationMS: 3)
+                watchdog.recordAccounting(durationMS: 2, cacheHits: i, cacheMisses: 1)
+                if i >= 4 {
+                    try await Task.sleep(for: .milliseconds(10))
+                    watchdog.recordMainThreadLatency(
+                        ms: 120,
+                        rawCallStack: ["0   \(canary)   0x0000000100001234 $s8LLMUsage10UsageStoreC7refreshyyYaF + 48"]
+                    )
+                }
+                watchdog.endRefresh(cycle, succeeded: true, sessionCount: 12)
+            }
+            let summary = watchdog.summary()
+            try requireRegression(summary.sampleCount == 4 && summary.anomalyCount == 2 && summary.currentFootprintMB > 0,
+                                  "Watchdog ring buffers exceeded configured bounds")
+            let exported = String(decoding: try watchdog.exportJSON(appVersion: "1.6.4"), as: UTF8.self)
+            try requireRegression(!exported.contains("private-secret-user") && !exported.contains("confidential-project")
+                                  && exported.contains("mainThreadHitch") && exported.contains("LLM Usage"),
+                                  "Watchdog failed to sanitize private path from stack frames")
+            watchdog.reset(clearDisk: true)
+            try requireRegression(watchdog.summary().sampleCount == 0 && watchdog.summary().anomalyCount == 0,
+                                  "Watchdog reset left stale metrics")
         }
     }
 }

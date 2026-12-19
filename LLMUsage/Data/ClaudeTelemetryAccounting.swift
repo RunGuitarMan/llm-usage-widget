@@ -54,39 +54,50 @@ enum ClaudeTelemetryAccounting {
         }
         var seen = Set<String>()
         var uncertain = false
+        func flagUncertain(_ at: Date?, existing: Date? = nil) {
+            uncertain = true
+            if let day {
+                result.markUsageUncertain(at: day.date)
+            } else {
+                if let existing { result.markUsageUncertain(at: existing) }
+                if at != existing || existing == nil { result.markUsageUncertain(at: at) }
+            }
+        }
         var recovered = 0
         let models = Set(original.requests.filter { !$0.isReplay && !$0.model.isEmpty && $0.model != "<synthetic>" }.map(\.model))
         var requestIndexes: [String: [Int]] = [:], clientIndexes: [String: [Int]] = [:]
-        var withoutRequest = Set<String>(), withoutClient = Set<String>(), withoutEither = Set<String>()
+        var partialIdentityRequests: [String: [Int]] = [:]
         for (index, request) in original.requests.enumerated() where !request.isReplay && !request.isSupplemental {
             let modelKey = ClaudeTelemetryReconciler.modelKey(request.model)
             let identity = request.telemetryIdentity?.sessionID == sid ? request.telemetryIdentity : nil
-            if let id = identity?.requestID { requestIndexes[id, default: []].append(index) } else { withoutRequest.insert(modelKey) }
-            if let id = identity?.clientRequestID { clientIndexes[id, default: []].append(index) } else { withoutClient.insert(modelKey) }
-            if identity?.requestID == nil && identity?.clientRequestID == nil { withoutEither.insert(modelKey) }
+            if let id = identity?.requestID { requestIndexes[id, default: []].append(index) }
+            if let id = identity?.clientRequestID { clientIndexes[id, default: []].append(index) }
+            if identity?.requestID == nil || identity?.clientRequestID == nil {
+                partialIdentityRequests[modelKey, default: []].append(index)
+            }
         }
         for event in selected.sorted(by: { $0.date == $1.date ? ($0.callKey ?? "") < ($1.callKey ?? "") : $0.date < $1.date }) {
-            guard let key = event.callKey, !conflicts.contains(key) else { uncertain = true; continue }
+            guard let key = event.callKey, !conflicts.contains(key) else { flagUncertain(event.timestamp); continue }
             guard seen.insert(key).inserted else { continue }
             guard let date = event.timestamp, let model = event.model,
                   ClaudeTelemetrySanitizer.model(model) != nil,
                   let input = event.input, let output = event.output, let read = event.cacheRead, let write = event.cacheWrite,
                   [input, output, read, write].allSatisfy({ $0 >= 0 && $0 <= 1_000_000_000_000 }),
-                  let speed = event.speed else { uncertain = true; continue }
+                  let speed = event.speed else { flagUncertain(event.timestamp); continue }
             let tokens = Dictionary(uniqueKeysWithValues: zip(fields, [input, output, read, write]))
             let billingSpeed = speed == .fast ? "fast" : "standard"
             // Consider either identity, then require all shared identities to
             // agree. A conflicting request/client pair must not become a new call.
             let candidates = Set((event.requestID.flatMap { requestIndexes[$0] } ?? [])
                 + (event.clientRequestID.flatMap { clientIndexes[$0] } ?? [])).sorted()
-            guard candidates.count <= 1 else { uncertain = true; continue }
+            guard candidates.count <= 1 else { flagUncertain(date); continue }
             let existing = candidates.first.map { result.requests[$0] }
             if let existing {
                 let identity = existing.telemetryIdentity!
                 guard ClaudeTelemetryReconciler.modelsAgree(model, existing.model),
                       event.requestID == nil || identity.requestID == nil || event.requestID == identity.requestID,
                       event.clientRequestID == nil || identity.clientRequestID == nil || event.clientRequestID == identity.clientRequestID,
-                      existing.billing.speed == nil || existing.billing.speed == billingSpeed else { uncertain = true; continue }
+                      existing.billing.speed == nil || existing.billing.speed == billingSpeed else { flagUncertain(date, existing: existing.timestamp); continue }
                 if fields.allSatisfy({ existing.billing.tokens[$0] == tokens[$0] }),
                    existing.billing.speed == billingSpeed || (existing.billing.speed == nil && billingSpeed == "standard") { continue }
                 // A zero/absent counter or a growing streamed output can be
@@ -94,7 +105,7 @@ enum ClaudeTelemetryAccounting {
                 guard fields.allSatisfy({ field in
                     let old = existing.billing.tokens[field, default: 0]
                     return old == 0 || old == tokens[field] || (field == "output_tokens" && old <= tokens[field]!)
-                }) else { uncertain = true; continue }
+                }) else { flagUncertain(date, existing: existing.timestamp); continue }
             }
             // A validated session total already includes its calls. Unknown
             // boundaries stay conservative and visibly incomplete.
@@ -103,7 +114,7 @@ enum ClaudeTelemetryAccounting {
             } else {
                 switch ClaudeAccountingCoverage.state(result.claudeAccountingCoverage, model: model, date: date) {
                 case .covered: continue
-                case .unknown: uncertain = true; continue
+                case .unknown: flagUncertain(date); continue
                 case .billable: break
                 }
             }
@@ -115,7 +126,7 @@ enum ClaudeTelemetryAccounting {
                 guard billingSpeed == "standard", let cost = event.costUSD.flatMap({ Double($0) }),
                       let rate = ClaudeTelemetryReconciler.rate(for: model, in: rates),
                       let split = ClaudeCacheTTL.split(cost: cost, input: input, output: output, read: read, write: write, rates: rate)
-                else { uncertain = true; continue }
+                else { flagUncertain(date, existing: existing?.timestamp); continue }
                 cache = split
             }
             if let index = candidates.first {
@@ -131,13 +142,27 @@ enum ClaudeTelemetryAccounting {
                 // Keep the original timestamp/day and visible message ownership.
             } else {
                 let aliases = models.filter { ClaudeTelemetryReconciler.modelsAgree($0, model) }
-                guard aliases.count <= 1 || aliases.contains(model) else { uncertain = true; continue }
-                // Requestless transcript rows may already own this API call.
-                // A timestamp or matching token count is not a billing identity.
+                guard aliases.count <= 1 || aliases.contains(model) else { flagUncertain(date); continue }
+                // Requestless transcript rows may already own this API call when
+                // their missing identity, counters and time window are compatible.
                 let modelKey = ClaudeTelemetryReconciler.modelKey(model)
-                let unidentifiable = event.requestID == nil ? withoutClient.contains(modelKey)
-                    : event.clientRequestID == nil ? withoutRequest.contains(modelKey) : withoutEither.contains(modelKey)
-                guard !unidentifiable, result.requests.count < TranscriptUsageParser.maximumRequests else { uncertain = true; continue }
+                let duration = max(0, (event.durationMS ?? 0) / 1_000)
+                let earliest = date.addingTimeInterval(-duration - 3_600)
+                let latest = date.addingTimeInterval(3_600)
+                let unidentifiable = (partialIdentityRequests[modelKey] ?? []).contains { idx in
+                    let other = original.requests[idx]
+                    let identity = other.telemetryIdentity?.sessionID == sid ? other.telemetryIdentity : nil
+                    let lacksSharedID = event.requestID == nil ? (identity?.clientRequestID == nil)
+                        : event.clientRequestID == nil ? (identity?.requestID == nil)
+                        : (identity?.requestID == nil && identity?.clientRequestID == nil)
+                    guard lacksSharedID else { return false }
+                    if let rowDate = other.timestamp, rowDate < earliest || rowDate > latest { return false }
+                    return fields.allSatisfy { field in
+                        let old = other.billing.tokens[field, default: 0]
+                        return old == 0 || old == tokens[field] || (field == "output_tokens" && old <= tokens[field]!)
+                    }
+                }
+                guard !unidentifiable, result.requests.count < TranscriptUsageParser.maximumRequests else { flagUncertain(date); continue }
                 let tariffModel = aliases.contains(model) ? model : aliases.first ?? model
                 let index = result.requests.count
                 if let id = event.requestID { requestIndexes[id, default: []].append(index) }
@@ -153,7 +178,6 @@ enum ClaudeTelemetryAccounting {
             recovered += 1
         }
         if uncertain {
-            result.markUsageUncertain(at: day?.date)
             let notice = L10n.text("Часть API-расходов нельзя однозначно восстановить из телеметрии. Итог может быть неполным.")
             if !result.notices.contains(notice) { result.notices.append(notice) }
         }

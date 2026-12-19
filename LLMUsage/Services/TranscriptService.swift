@@ -79,12 +79,14 @@ struct TranscriptService: Sendable {
             throw TranscriptError.unavailable(L10n.text("Для \(session.sourceLabel) пока нет автоматического поиска истории. Можно открыть сохранённый чат в JSON или JSONL."))
         }
         var matched: [URL] = []
+        var unmatched: [URL] = []
         var databases: [URL] = []
         var inspected = 0
         var discoveryIncomplete = false
         var databaseFailure: String?
         let fm = FileManager.default
-        let skipped = Set(["node_modules", ".git", "plugins", "skills", "cache", "debug", "file-history", "backups", "memories", "memory"])
+        let skipped = Set(["node_modules", ".git", "plugins", "skills", "cache", "debug", "file-history", "backups", "memories", "memory", "scratch", "browser_sandbox"])
+        let antigravitySkipped = Set(["steps", "tasks", "chunks", "media", ".user_uploaded"])
         for root in roots where fm.fileExists(atPath: root.path) {
             let scanRoots: [URL]
             switch session.sourceID {
@@ -102,7 +104,10 @@ struct TranscriptService: Sendable {
                     try Task.checkCancellation()
                     let info = try url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
                     if info.isDirectory == true {
-                        if skipped.contains(url.lastPathComponent) { enumerator.skipDescendants() }
+                        if skipped.contains(url.lastPathComponent)
+                            || (session.sourceID == "antigravity" && antigravitySkipped.contains(url.lastPathComponent)) {
+                            enumerator.skipDescendants()
+                        }
                         continue
                     }
                     guard info.isRegularFile == true else { continue }
@@ -115,13 +120,18 @@ struct TranscriptService: Sendable {
                           !url.lastPathComponent.hasSuffix(".settings.json"),
                           !["settings.json", "config.json", "auth.json", "history.jsonl", "sessions-index.json"].contains(url.lastPathComponent) else { continue }
                     if Self.matches(url: url, sessionID: session.rawID) { matched.append(url) }
-                    else {
-                        do { if try headerMatches(url, sessionID: session.rawID) { matched.append(url) } }
-                        catch is CancellationError { throw CancellationError() }
-                        catch { discoveryIncomplete = true }
-                    }
+                    else { unmatched.append(url) }
                 }
             }
+        }
+        for url in unmatched {
+            try Task.checkCancellation()
+            if !matched.isEmpty, Self.hasDistinctForeignUUID(url: url, source: session.sourceID, sessionID: session.rawID) {
+                continue
+            }
+            do { if try headerMatches(url, sessionID: session.rawID) { matched.append(url) } }
+            catch is CancellationError { throw CancellationError() }
+            catch { discoveryIncomplete = true }
         }
         // Databases contain many sessions. Every query below is bound to the selected ID.
         for database in databases.sorted(by: { $0.path < $1.path }) {
@@ -180,8 +190,8 @@ struct TranscriptService: Sendable {
         // conversation, never concatenate backups into a misleading mixed timeline.
         let preferred = matched.sorted { lhs, rhs in
             func score(_ url: URL) -> Int {
-                if url.lastPathComponent == "context.jsonl" { return 0 }
-                if url.lastPathComponent == "wire.jsonl" { return 2 }
+                if url.lastPathComponent == "context.jsonl" || url.lastPathComponent == "transcript_full.jsonl" { return 0 }
+                if url.lastPathComponent == "wire.jsonl" || url.lastPathComponent == "transcript.jsonl" { return 2 }
                 if url.path.contains("archived_sessions") { return 3 }
                 return 1
             }
@@ -213,20 +223,60 @@ struct TranscriptService: Sendable {
         if leaf.count >= 36, UUID(uuidString: String(leaf.suffix(36))) != nil,
            stem.hasSuffix(String(leaf.suffix(36))) { return true }
         if url.deletingLastPathComponent().lastPathComponent == leaf { return true }
+        if !leaf.isEmpty, ["transcript_full.jsonl", "transcript.jsonl"].contains(url.lastPathComponent),
+           url.path.contains("/" + leaf + "/.system_generated/logs/") { return true }
+        if !leaf.isEmpty, url.path.contains("/" + leaf + "/subagents/") { return true }
         if id.contains("/"), url.path.contains("/" + id + "/") { return true }
         return false
     }
 
+    private static func hasDistinctForeignUUID(url: URL, source: String, sessionID: String) -> Bool {
+        let id = sessionID.hasSuffix(".jsonl") ? String(sessionID.dropLast(6)) : sessionID
+        let leaf = (id as NSString).lastPathComponent
+        let targetUUID = leaf.count >= 36 ? UUID(uuidString: String(leaf.suffix(36))) : nil
+        guard let targetUUID else { return false }
+        let stem = url.deletingPathExtension().lastPathComponent
+        if source == "claude" {
+            if let fileUUID = UUID(uuidString: stem) { return fileUUID != targetUUID }
+            let parent = url.deletingLastPathComponent()
+            if parent.lastPathComponent == "subagents",
+               let ownerUUID = UUID(uuidString: parent.deletingLastPathComponent().lastPathComponent) {
+                return ownerUUID != targetUUID
+            }
+            return false
+        }
+        if source == "codex", stem.count >= 36, let rolloutUUID = UUID(uuidString: String(stem.suffix(36))) {
+            return rolloutUUID != targetUUID
+        }
+        if source == "antigravity" {
+            let logs = url.deletingLastPathComponent()
+            if logs.lastPathComponent == "logs",
+               logs.deletingLastPathComponent().lastPathComponent == ".system_generated",
+               let ownerUUID = UUID(uuidString: logs.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent) {
+                return ownerUUID != targetUUID
+            }
+        }
+        return false
+    }
+
+    private static let unicodeEscapeNeedle = Data("\\u".utf8)
+
     private func headerMatches(_ url: URL, sessionID: String) throws -> Bool {
+        let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        if size > byteLimit || size == 0 { return false }
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
-        let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        if size > byteLimit { return false }
         let data = try handle.read(upToCount: url.pathExtension == "json" ? size : 128 * 1024) ?? Data()
+        let fastNeedle: Data? = (!sessionID.isEmpty && !sessionID.contains("\\") && !sessionID.contains("\""))
+            ? Data(sessionID.utf8) : nil
         // Inspect only identities, not arbitrary occurrences of an ID in chat text.
         let candidates: [Data] = ["jsonl", "ndjson"].contains(url.pathExtension)
             ? data.split(separator: UInt8(10)).prefix(3).map { Data($0) } : [data]
         for candidate in candidates {
+            if let fastNeedle, candidate.range(of: fastNeedle) == nil,
+               candidate.range(of: Self.unicodeEscapeNeedle) == nil {
+                continue
+            }
             guard let record = (try? JSONSerialization.jsonObject(with: candidate)) as? [String: Any] else { continue }
             let payload = TranscriptJSON.object(record["payload"])
             for key in ["sessionId", "sessionID", "session_id", "id"] where record[key] as? String == sessionID || payload[key] as? String == sessionID { return true }
@@ -277,7 +327,8 @@ struct TranscriptService: Sendable {
             }
             return (records, invalid)
         }
-        if let json = try? JSONSerialization.jsonObject(with: data) {
+        if !Self.isDefinitelyMultiObjectNDJSON(data),
+           let json = autoreleasepool(invoking: { try? JSONSerialization.jsonObject(with: data) }) {
             if let records = json as? [Any] {
                 let parsed = try arrayRecords(records)
                 return (parsed.records, parsed.invalid, data.count)
@@ -297,16 +348,43 @@ struct TranscriptService: Sendable {
         }
         var records: [[String: Any]] = []
         var invalid = 0
-        for line in data.split(separator: 10) {
+        var lineStart = data.startIndex
+        while lineStart < data.endIndex {
             try Task.checkCancellation()
+            let lineEnd = data[lineStart...].firstIndex(of: 10) ?? data.endIndex
+            let line = data[lineStart..<lineEnd]
+            lineStart = lineEnd < data.endIndex ? lineEnd + 1 : data.endIndex
             if line.allSatisfy({ $0 == 32 || $0 == 13 || $0 == 9 }) { continue }
-            if let record = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any] { records.append(record) }
+            let parsedRow: [String: Any]? = autoreleasepool {
+                (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any]
+            }
+            if let record = parsedRow { records.append(record) }
             else {
                 invalid += 1
                 records.append(["type": "unparsed", "original_line": String(decoding: line, as: UTF8.self)])
             }
         }
         return (records, invalid, data.count)
+    }
+
+    /// Detects `{"..."}\n{"...` in O(1) at the first line break. In RFC 8259 JSON,
+    /// raw 0x0A is never valid inside a string literal and `}` followed by `{`
+    /// without `,` is never valid in a single JSON document.
+    private static func isDefinitelyMultiObjectNDJSON(_ data: Data) -> Bool {
+        func isWS(_ b: UInt8) -> Bool { b == 32 || b == 9 || b == 13 || b == 10 }
+        guard let firstBrace = data.firstIndex(where: { !isWS($0) }), data[firstBrace] == 123,
+              let newline = data[firstBrace...].firstIndex(of: 10), newline > firstBrace else {
+            return false
+        }
+        var before = newline - 1
+        while before > firstBrace && isWS(data[before]) { before -= 1 }
+        guard data[before] == 125 else { return false }
+        let afterStart = newline + 1
+        guard afterStart < data.endIndex,
+              let nextToken = data[afterStart...].firstIndex(where: { !isWS($0) }) else {
+            return false
+        }
+        return data[nextToken] == 123
     }
 }
 

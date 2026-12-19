@@ -25,7 +25,15 @@ struct StrictJSON {
         guard parser.offset == parser.bytes.count else { throw Failure.invalid }
         return node
     }
-    private mutating func whitespace() { while offset < bytes.count && [9, 10, 13, 32].contains(bytes[offset]) { offset += 1 } }
+    private static let stringDecoder = JSONDecoder()
+
+    private mutating func whitespace() {
+        while offset < bytes.count {
+            let b = bytes[offset]
+            guard b == 32 || b == 10 || b == 13 || b == 9 else { break }
+            offset += 1
+        }
+    }
     private mutating func take(_ byte: UInt8) -> Bool {
         guard offset < bytes.count, bytes[offset] == byte else { return false }
         offset += 1; return true
@@ -34,14 +42,20 @@ struct StrictJSON {
         let start = offset
         guard take(34) else { throw Failure.invalid }
         var escaped = false
+        var sawEscape = false
         while offset < bytes.count {
             let byte = bytes[offset]; offset += 1
             guard byte >= 32 else { throw Failure.invalid }
             if byte == 34 && !escaped {
-                guard let value = try? JSONDecoder().decode(String.self, from: Data(bytes[start..<offset])) else { throw Failure.invalid }
+                if !sawEscape {
+                    let slice = bytes[(start + 1)..<(offset - 1)]
+                    guard let value = String(bytes: slice, encoding: .utf8) else { throw Failure.invalid }
+                    return value
+                }
+                guard let value = try? Self.stringDecoder.decode(String.self, from: Data(bytes[start..<offset])) else { throw Failure.invalid }
                 return value
             }
-            if byte == 92 && !escaped { escaped = true } else { escaped = false }
+            if byte == 92 && !escaped { escaped = true; sawEscape = true } else { escaped = false }
         }
         throw Failure.invalid
     }

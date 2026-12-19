@@ -103,14 +103,38 @@ enum ClaudeTelemetryReconciler {
             hasTranscript: transcript != nil, reasons: reasons)
     }
     static let rateKeys: Set<String> = ["inputCostPerToken", "outputCostPerToken", "cacheCreationInputTokenCost", "cacheReadInputTokenCost", "cacheCreationInputTokenCostAbove1hr", "inputCostPerTokenAbove200kTokens", "outputCostPerTokenAbove200kTokens", "cacheCreationInputTokenCostAbove200kTokens", "cacheReadInputTokenCostAbove200kTokens", "fastMultiplier", "maxInputTokens"]
-    /// The report's tariff for a model: its exact key, otherwise every alias of
+    static let rateComparisonKeys = ["inputCostPerToken", "outputCostPerToken", "cacheReadInputTokenCost", "cacheCreationInputTokenCost", "cacheCreationInputTokenCostAbove1hr"]
+    static func isDirectAnthropicModel(_ model: String) -> Bool {
+        var value = model.lowercased()
+        if value.hasSuffix(":batch") { return false }
+        if value.hasSuffix("[1m]") { value.removeLast(4) }
+        return value.hasPrefix("claude-") || value.hasPrefix("anthropic/claude-")
+            || value.hasPrefix("anthropic.claude-") || value.hasPrefix("global.anthropic.claude-")
+    }
+    static func ratesAgree(_ lhs: [String: Double], _ rhs: [String: Double]) -> Bool {
+        guard ClaudeCacheTTL.isTiered(lhs) == ClaudeCacheTTL.isTiered(rhs) else { return false }
+        return rateComparisonKeys.allSatisfy { key in
+            switch (lhs[key], rhs[key]) {
+            case (nil, nil): return true
+            case let (a?, b?): return abs(a - b) <= max(1e-15, max(abs(a), abs(b)) * 1e-9)
+            default: return false
+            }
+        }
+    }
+    /// The report's tariff for a model: its exact key, direct first-party Anthropic
+    /// aliases for unqualified/anthropic Claude models, otherwise every alias of
     /// the same Claude model, which must agree. Batch keys never match.
     static func rate(for model: String, in rates: [String: [String: Double]]) -> [String: Double]? {
         if let exact = rates[model] { return exact }
+        if isDirectAnthropicModel(model) {
+            let direct = rates.filter { isDirectAnthropicModel($0.key) && modelsAgree($0.key, model) }.map(\.value)
+            if let first = direct.first {
+                return direct.allSatisfy { ratesAgree($0, first) } ? first : nil
+            }
+        }
         let candidates = rates.filter { modelsAgree($0.key, model) }.map(\.value)
         guard let first = candidates.first else { return nil }
-        let keys = ["inputCostPerToken", "outputCostPerToken", "cacheReadInputTokenCost", "cacheCreationInputTokenCost", "cacheCreationInputTokenCostAbove1hr"]
-        return candidates.allSatisfy { candidate in keys.allSatisfy { candidate[$0] == first[$0] } && ClaudeCacheTTL.isTiered(candidate) == ClaudeCacheTTL.isTiered(first) } ? first : nil
+        return candidates.allSatisfy { ratesAgree($0, first) } ? first : nil
     }
     /// Numeric pricing projection only. Unknown keys and strings never survive.
     static func rates(_ data: Data) -> [String: [String: Double]] {

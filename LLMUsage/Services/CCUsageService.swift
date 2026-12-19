@@ -6,11 +6,253 @@ struct ProcessOutput: Sendable {
     var stderr: String
 }
 
-private final class CancellationFlag: @unchecked Sendable {
+private final class ProcessExecution: @unchecked Sendable {
+    private static let monitorQueue = DispatchQueue(label: "LLMUsage.process-monitor", qos: .utility, attributes: .concurrent)
+
     private let lock = NSLock()
-    private var value = false
-    func cancel() { lock.lock(); value = true; lock.unlock() }
-    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return value }
+    private let timeout: TimeInterval
+    private let maximumBytes: Int
+    private var continuation: CheckedContinuation<ProcessOutput, Error>?
+    private var timer: DispatchSourceTimer?
+    private var process: Process?
+    private var processGroup: pid_t?
+    private var directory: URL?
+    private var outputURL: URL?
+    private var errorURL: URL?
+    private var outputHandle: FileHandle?
+    private var errorHandle: FileHandle?
+    private var failure: Error?
+    private var completed = false
+    private var cancelledBeforeStart = false
+
+    init(timeout: TimeInterval, maximumBytes: Int) {
+        self.timeout = timeout
+        self.maximumBytes = maximumBytes
+    }
+
+    func start(executable: URL, arguments: [String], environment: [String: String]?,
+               continuation: CheckedContinuation<ProcessOutput, Error>) {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("llmusage-\(UUID().uuidString)")
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            let outputURL = directory.appendingPathComponent("stdout")
+            let errorURL = directory.appendingPathComponent("stderr")
+            FileManager.default.createFile(atPath: outputURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
+            FileManager.default.createFile(atPath: errorURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
+            let output = try FileHandle(forWritingTo: outputURL)
+            let error = try FileHandle(forWritingTo: errorURL)
+
+            let process = Process()
+            process.executableURL = executable
+            process.arguments = arguments
+            process.environment = environment ?? ProcessRunner.environment(for: executable)
+            process.standardInput = FileHandle.nullDevice
+            // Files, rather than undrained pipes, avoid deadlocks with verbose CLI output.
+            process.standardOutput = output
+            process.standardError = error
+            process.terminationHandler = { [weak self] proc in
+                self?.handleTermination(proc)
+            }
+
+            lock.lock()
+            self.continuation = continuation
+            self.directory = directory
+            self.outputURL = outputURL
+            self.errorURL = errorURL
+            self.outputHandle = output
+            self.errorHandle = error
+            self.process = process
+            if cancelledBeforeStart {
+                self.completed = true
+                self.continuation = nil
+                lock.unlock()
+                cleanupFiles()
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            lock.unlock()
+
+            do {
+                try process.run()
+            } catch {
+                lock.lock()
+                let pending = self.completed ? nil : self.continuation
+                self.completed = true
+                self.continuation = nil
+                lock.unlock()
+                cleanupFiles()
+                pending?.resume(throwing: UsageError.processFailed(-1, error.localizedDescription))
+                return
+            }
+
+            let pid = process.processIdentifier
+            let pgid: pid_t? = (pid > 0 && getpgid(pid) == pid) ? pid : nil
+            let start = ProcessInfo.processInfo.systemUptime
+            let timer = DispatchSource.makeTimerSource(queue: Self.monitorQueue)
+            timer.schedule(deadline: .now() + .milliseconds(40), repeating: .milliseconds(40), leeway: .milliseconds(10))
+            timer.setEventHandler { [weak self] in
+                self?.pollLimits(start: start)
+            }
+
+            var shouldCancelImmediately = false
+            lock.lock()
+            self.processGroup = pgid
+            if self.completed {
+                lock.unlock()
+                timer.cancel()
+                return
+            }
+            if self.cancelledBeforeStart {
+                shouldCancelImmediately = true
+            } else {
+                self.timer = timer
+                timer.resume()
+            }
+            lock.unlock()
+
+            if shouldCancelImmediately {
+                timer.cancel()
+                abort(with: CancellationError())
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            continuation.resume(throwing: error)
+        }
+    }
+
+    func cancel() {
+        var shouldAbort = false
+        lock.lock()
+        cancelledBeforeStart = true
+        if process != nil && !completed {
+            shouldAbort = true
+        }
+        lock.unlock()
+        if shouldAbort {
+            abort(with: CancellationError())
+        }
+    }
+
+    private func pollLimits(start: TimeInterval) {
+        lock.lock()
+        if completed || failure != nil {
+            lock.unlock()
+            return
+        }
+        let outURL = outputURL
+        let errURL = errorURL
+        lock.unlock()
+
+        if ProcessInfo.processInfo.systemUptime - start > timeout {
+            abort(with: UsageError.timedOut)
+            return
+        }
+        let outputSize = (outURL.flatMap { try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize }) ?? 0
+        let errorSize = (errURL.flatMap { try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize }) ?? 0
+        if outputSize + errorSize > maximumBytes {
+            abort(with: UsageError.outputTooLarge)
+        }
+    }
+
+    private func abort(with error: Error) {
+        let proc: Process?
+        let pgid: pid_t?
+        let activeTimer: DispatchSourceTimer?
+        lock.lock()
+        if completed {
+            lock.unlock()
+            return
+        }
+        if failure == nil || error is CancellationError {
+            if failure == nil { failure = error }
+        }
+        proc = process
+        pgid = processGroup
+        activeTimer = timer
+        timer = nil
+        lock.unlock()
+
+        activeTimer?.cancel()
+        guard let proc else { return }
+        if proc.isRunning { proc.terminate() }
+        let pid = proc.processIdentifier
+        // terminate() signals the group, but a wrapper or child can ignore SIGTERM.
+        // Escalate the isolated group if it is still alive after 0.5s.
+        Self.monitorQueue.asyncAfter(deadline: .now() + .milliseconds(500)) { [weak self] in
+            if let self {
+                self.lock.lock()
+                let done = self.completed
+                self.lock.unlock()
+                if done { return }
+            }
+            if let pgid { kill(-pgid, SIGKILL) }
+            else if pid > 0 { kill(pid, SIGKILL) }
+        }
+    }
+
+    private func handleTermination(_ proc: Process) {
+        let pending: CheckedContinuation<ProcessOutput, Error>?
+        let recordedFailure: Error?
+        let pgid: pid_t?
+        let activeTimer: DispatchSourceTimer?
+        let outURL: URL?
+        let errURL: URL?
+
+        lock.lock()
+        if completed {
+            lock.unlock()
+            return
+        }
+        completed = true
+        pending = continuation
+        continuation = nil
+        recordedFailure = failure ?? (cancelledBeforeStart ? CancellationError() : nil)
+        pgid = processGroup
+        activeTimer = timer
+        timer = nil
+        outURL = outputURL
+        errURL = errorURL
+        lock.unlock()
+
+        activeTimer?.cancel()
+        defer { cleanupFiles() }
+
+        if let recordedFailure {
+            // Ensure descendants left behind by an exited wrapper are also reaped.
+            if let pgid { kill(-pgid, SIGKILL) }
+            pending?.resume(throwing: recordedFailure)
+            return
+        }
+
+        do {
+            try? outputHandle?.close(); outputHandle = nil
+            try? errorHandle?.close(); errorHandle = nil
+            guard let outURL, let errURL else { throw UsageError.processFailed(-1, "Missing process output") }
+            let errorReader = try FileHandle(forReadingFrom: errURL)
+            defer { try? errorReader.close() }
+            let stderr = String(decoding: try errorReader.read(upToCount: 16_384) ?? Data(), as: UTF8.self)
+            guard proc.terminationStatus == 0 else {
+                throw UsageError.processFailed(proc.terminationStatus, stderr)
+            }
+            let size = try outURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            guard size <= maximumBytes else { throw UsageError.outputTooLarge }
+            let data = try Data(contentsOf: outURL)
+            guard data.count <= maximumBytes else { throw UsageError.outputTooLarge }
+            pending?.resume(returning: .init(stdout: data, stderr: stderr))
+        } catch {
+            pending?.resume(throwing: error)
+        }
+    }
+
+    private func cleanupFiles() {
+        try? outputHandle?.close(); outputHandle = nil
+        try? errorHandle?.close(); errorHandle = nil
+        if let directory {
+            try? FileManager.default.removeItem(at: directory)
+            self.directory = nil
+        }
+    }
 }
 
 struct ProcessRunner: Sendable {
@@ -18,73 +260,22 @@ struct ProcessRunner: Sendable {
     var maximumBytes = 32 * 1_024 * 1_024
 
     func run(executable: URL, arguments: [String], environment: [String: String]? = nil) async throws -> ProcessOutput {
-        let flag = CancellationFlag()
+        try Task.checkCancellation()
+        let startedAt = DispatchTime.now().uptimeNanoseconds
+        let signpost = PerformanceWatchdog.shared.signposter.beginInterval("CCUsageCLI")
+        defer {
+            PerformanceWatchdog.shared.signposter.endInterval("CCUsageCLI", signpost)
+            PerformanceWatchdog.shared.recordSubprocess(durationMS: PerformanceWatchdog.monotonicMS(since: startedAt))
+        }
+        let execution = ProcessExecution(timeout: timeout, maximumBytes: maximumBytes)
         return try await withTaskCancellationHandler(operation: {
             try Task.checkCancellation()
-            return try await Task.detached(priority: .utility) {
-                try runBlocking(executable: executable, arguments: arguments, environment: environment, flag: flag)
-            }.value
-        }, onCancel: { flag.cancel() })
-    }
-
-    private func runBlocking(executable: URL, arguments: [String], environment: [String: String]?, flag: CancellationFlag) throws -> ProcessOutput {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("llmusage-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let outputURL = directory.appendingPathComponent("stdout")
-        let errorURL = directory.appendingPathComponent("stderr")
-        FileManager.default.createFile(atPath: outputURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        FileManager.default.createFile(atPath: errorURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        let output = try FileHandle(forWritingTo: outputURL)
-        let error = try FileHandle(forWritingTo: errorURL)
-        defer { try? output.close(); try? error.close() }
-        let process = Process()
-        process.executableURL = executable
-        process.arguments = arguments
-        process.environment = environment ?? Self.environment(for: executable)
-        process.standardInput = FileHandle.nullDevice
-        // Files, rather than undrained pipes, avoid deadlocks with verbose CLI output.
-        process.standardOutput = output
-        process.standardError = error
-        do { try process.run() }
-        catch { throw UsageError.processFailed(-1, error.localizedDescription) }
-        // Foundation normally gives the command its own process group. Retain
-        // that identity while it is alive; never signal the app's process group.
-        let processGroup = getpgid(process.processIdentifier) == process.processIdentifier ? process.processIdentifier : nil
-        let start = ProcessInfo.processInfo.systemUptime
-        var failure: Error?
-        while process.isRunning {
-            if flag.isCancelled { failure = CancellationError(); break }
-            if ProcessInfo.processInfo.systemUptime - start > timeout { failure = UsageError.timedOut; break }
-            let outputSize = (try? outputURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            let errorSize = (try? errorURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            if outputSize + errorSize > maximumBytes { failure = UsageError.outputTooLarge; break }
-            Thread.sleep(forTimeInterval: 0.025)
-        }
-        if let failure {
-            if process.isRunning { process.terminate() }
-            let deadline = ProcessInfo.processInfo.systemUptime + 0.5
-            while process.isRunning && ProcessInfo.processInfo.systemUptime < deadline { Thread.sleep(forTimeInterval: 0.01) }
-            // terminate() signals the group, but a wrapper or child can ignore
-            // SIGTERM. Escalate the same isolated group, including descendants
-            // left behind by a wrapper that has already exited.
-            if let processGroup { kill(-processGroup, SIGKILL) }
-            else if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-            process.waitUntilExit()
-            throw failure
-        }
-        process.waitUntilExit()
-        if flag.isCancelled { throw CancellationError() }
-        let errorReader = try FileHandle(forReadingFrom: errorURL)
-        defer { try? errorReader.close() }
-        let stderr = String(decoding: try errorReader.read(upToCount: 16_384) ?? Data(), as: UTF8.self)
-        guard process.terminationStatus == 0 else { throw UsageError.processFailed(process.terminationStatus, stderr) }
-        let size = try outputURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        guard size <= maximumBytes else { throw UsageError.outputTooLarge }
-        let data = try Data(contentsOf: outputURL)
-        guard data.count <= maximumBytes else { throw UsageError.outputTooLarge }
-        return .init(stdout: data, stderr: stderr)
+            return try await withCheckedThrowingContinuation { continuation in
+                execution.start(executable: executable, arguments: arguments, environment: environment, continuation: continuation)
+            }
+        }, onCancel: {
+            execution.cancel()
+        })
     }
 
     static func environment(for executable: URL) -> [String: String] {
@@ -166,7 +357,7 @@ struct CCUsageService: CCUsageServing {
     var engineID: String? { runtime == nil ? nil : CCUsageManifest.bundled?.engineID }
     let resolver = CCUsageExecutableResolver()
     let runner = ProcessRunner()
-    var pricing: any ClaudePricingProviding = ClaudePricingCache(includeTranscriptModels: true)
+    var pricing: any ClaudePricingProviding = ClaudePricingCache.sharedTranscript
     var pricingArchive = TranscriptPricingArchive()
     // Test seam for isolated real-helper checks; production inherits its runtime environment.
     var environment: [String: String]?
@@ -198,8 +389,9 @@ struct CCUsageService: CCUsageServing {
         let configurationDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("llmusage-pricing-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: configurationDirectory) }
         var pricingArguments: [String] = []
-        let contents = try CCUsagePricingConfiguration.contents(prices: prices, environment: executionEnvironment(for: executable))
-        let pricingKey = try? pricingArchive.save(configuration: contents, environment: executionEnvironment(for: executable), engineID: engineID)
+        let baseEnvironment = executionEnvironment(for: executable)
+        let contents = try CCUsagePricingConfiguration.contents(prices: prices, environment: baseEnvironment)
+        let pricingKey = try? pricingArchive.save(configuration: contents, environment: baseEnvironment, engineID: engineID)
         if !prices.isEmpty {
             try FileManager.default.createDirectory(at: configurationDirectory, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
@@ -212,23 +404,39 @@ struct CCUsageService: CCUsageServing {
         var telemetryEvents: [String: [ClaudeTelemetryEvent]] = [:]
         var telemetryFailed = false
         if let store = telemetryStore ?? (runtime == nil ? nil : .shared) {
-            do { telemetryEvents = try await store.snapshot().sessions }
+            do { telemetryEvents = try await store.eventsForAccounting(on: day) }
             catch is CancellationError { throw CancellationError() }
             catch { telemetryFailed = true }
         }
-        let accounting = ClaudeAccountingService(environment: executionEnvironment(for: executable),
+        let accounting = ClaudeAccountingService(environment: baseEnvironment,
             telemetryEvents: telemetryEvents, telemetryFailed: telemetryFailed)
-        async let claude = fetchReport(.claude, day: day, executable: executable, extraArguments: extraArguments)
+        async let claude = fetchReport(.claude, day: day, executable: executable, extraArguments: extraArguments, environment: baseEnvironment)
         guard mode == .allAgents else {
             let focused = try await claude
-            var result = try await accounting.reconcile(focused, executable: executable, configuration: contents)
+            var result = try await accounting.reconcile(focused, executable: executable, configuration: contents, pricingKey: pricingKey)
             result.pricingKey = pricingKey
             return result
         }
 
-        async let unified = fetchReport(.unified, day: day, executable: executable, extraArguments: extraArguments)
+        // The unified command otherwise loads every historical Claude transcript
+        // without `--since` file pruning, only for its Claude rows to be replaced
+        // by `focused` below. Point its Claude root to an empty directory while
+        // preserving any discovered user ccusage.json options.
+        let emptyClaude = configurationDirectory.appendingPathComponent("empty-claude", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyClaude.appendingPathComponent("projects", isDirectory: true),
+                                                withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        if pricingArguments.isEmpty {
+            let config = emptyClaude.appendingPathComponent("ccusage.json")
+            try contents.write(to: config, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: config.path)
+        }
+        var unifiedEnvironment = baseEnvironment
+        unifiedEnvironment["CLAUDE_CONFIG_DIR"] = emptyClaude.path
+        let isolatedUnifiedEnvironment = unifiedEnvironment
+
+        async let unified = fetchReport(.unified, day: day, executable: executable, extraArguments: extraArguments, environment: isolatedUnifiedEnvironment)
         let (rawFocused, combined) = try await (claude, unified)
-        let focused = try await accounting.reconcile(rawFocused, executable: executable, configuration: contents)
+        let focused = try await accounting.reconcile(rawFocused, executable: executable, configuration: contents, pricingKey: pricingKey)
         // ccusage 20.0.24/26 filters whole Claude sessions by lastActivity in the
         // unified report. The focused command filters entries before summing.
         // Always replace Claude, including when its focused report is empty.
@@ -236,8 +444,8 @@ struct CCUsageService: CCUsageServing {
         guard sessions.count <= 100_000 else { throw UsageError.outputTooLarge }
         return .init(generatedAt: Date(), day: day, sessions: sessions, pricingKey: pricingKey)
     }
-    private func fetchReport(_ report: CCUsageDecoder.Report, day: UsageDay, executable: URL, extraArguments: [String]) async throws -> UsageSnapshot {
-        let result = try await runner.run(executable: executable, arguments: Self.arguments(for: day, report: report) + extraArguments, environment: executionEnvironment(for: executable))
+    private func fetchReport(_ report: CCUsageDecoder.Report, day: UsageDay, executable: URL, extraArguments: [String], environment: [String: String]) async throws -> UsageSnapshot {
+        let result = try await runner.run(executable: executable, arguments: Self.arguments(for: day, report: report) + extraArguments, environment: environment)
         return try CCUsageDecoder.decode(result.stdout, day: day, report: report)
     }
     func diagnose(customPath: String, forceDetect: Bool = false) async throws -> CLIDiagnostics {

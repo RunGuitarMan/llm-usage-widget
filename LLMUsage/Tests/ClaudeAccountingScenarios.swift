@@ -213,6 +213,46 @@ enum ClaudeAccountingScenarios {
             var unpriced = try decode(files: [rows])
             ClaudeSessionAccounting.resolveCacheTTL(&unpriced, rates: [:])
             try require(unpriced.notices.contains(L10n.text("Для записи кэша без разбивки TTL применена ставка 5 минут.")), "Unsolved TTL not disclosed")
+
+            var explicitModelUsage = modelTotal([101, 20, 0, 1100], cost: 999)
+            explicitModelUsage["cacheCreationEphemeral5mInputTokens"] = 700
+            explicitModelUsage["cacheCreationEphemeral1hInputTokens"] = 400
+            var mainWithSplit = response("main", at: "2026-10-07T10:00:00Z", tokens: main)
+            var mainMsg = mainWithSplit["message"] as! [String: Any]
+            var mainUsage = mainMsg["usage"] as! [String: Any]
+            mainUsage["cache_creation"] = ["ephemeral_5m_input_tokens": 100, "ephemeral_1h_input_tokens": 0]
+            mainMsg["usage"] = mainUsage; mainWithSplit["message"] = mainMsg
+            let explicitRows = [mainWithSplit, placeholder("agent", at: "2026-10-07T10:00:05Z"),
+                                total(models: [costStateModel: explicitModelUsage])]
+            var explicit = try decode(files: [explicitRows])
+            ClaudeSessionAccounting.resolveCacheTTL(&explicit, rates: [:])
+            try require(explicit.requests.first(where: \.isSupplemental)?.billing.cacheCreation == ["ephemeral_5m_input_tokens": 600, "ephemeral_1h_input_tokens": 400],
+                        "Explicit 2.1.33x cost-state 5m/1h split lost when costUSD tariff differs")
+            try require(!explicit.notices.contains(L10n.text("Для записи кэша без разбивки TTL применена ставка 5 минут.")),
+                        "Explicit cost-state split triggered 5-minute fallback notice")
+
+            var mismatchedExplicit = explicitModelUsage
+            mismatchedExplicit["cacheCreationEphemeral1hInputTokens"] = 401
+            let invalidExplicit = try decode(files: [[mainWithSplit, total(models: [costStateModel: mismatchedExplicit])]])
+            try require(invalidExplicit.usageUncertain && invalidExplicit.requests.allSatisfy { !$0.isSupplemental },
+                        "Inconsistent explicit 5m/1h cost-state split accepted")
+
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("fork-foreign-snapshot-\(UUID())")
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let forkFile = root.appendingPathComponent("00000000-0000-4000-8000-000000000299.jsonl")
+            let forkRows: [[String: Any]] = [
+                total("00000000-0000-4000-8000-000000000111", models: [costStateModel: modelTotal([50, 10, 0, 0], cost: 0.01)]),
+                mainWithSplit,
+                total("00000000-0000-4000-8000-000000000299", models: [costStateModel: modelTotal([101, 20, 0, 1100], cost: 0.02)])
+            ]
+            let forkData = try forkRows.reduce(into: Data()) { acc, r in
+                acc += try JSONSerialization.data(withJSONObject: r); acc.append(10)
+            }
+            try forkData.write(to: forkFile)
+            let forkParsed = try ClaudeAccountingService.read(forkFile, sessionID: "00000000-0000-4000-8000-000000000299")
+            try require(forkParsed != nil && forkParsed!.usageUncertain && forkParsed!.requests.allSatisfy { !$0.isSupplemental },
+                        "Forked transcript with parent cost-state either aborted telemetry read or accepted post-fork cumulative total")
         }
     }
     static func run(check: (String, () async throws -> Void) async -> Void) async {

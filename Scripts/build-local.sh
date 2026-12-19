@@ -17,7 +17,7 @@ bash Scripts/build-icons.sh
 python3 Scripts/app_artifact.py inputs --inputs "$STAGE/inputs.json"
 python3 Scripts/package-bundle.py app "$APP"
 source Scripts/app-sources.sh
-"$LLM_SWIFTC" -parse-as-library -module-name LLMUsage -sdk "$SDK_PATH" \
+"$LLM_SWIFTC" -O -parse-as-library -module-name LLMUsage -sdk "$SDK_PATH" \
   -target "$(uname -m)-apple-macosx26.0" -module-cache-path "$PWD/build/ModuleCache" \
   "${LLM_APP_SOURCES[@]}" "${LLM_SPARKLE_FLAGS[@]}" -o "$APP/Contents/MacOS/LLM Usage"
 python3 Scripts/verify-review-boundary.py "$APP/Contents/MacOS/LLM Usage"

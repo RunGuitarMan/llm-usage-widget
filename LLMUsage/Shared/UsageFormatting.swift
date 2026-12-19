@@ -3,6 +3,73 @@ import Foundation
 enum UsageFormat {
     private static let posix = Locale(identifier: "en_US_POSIX")
 
+    private static func trimmedFormatter(locale: Locale, digits: Int) -> NumberFormatter {
+        let key = "LLMUsage.NF.trimmed|\(locale.identifier)|\(digits)"
+        let dict = Thread.current.threadDictionary
+        if let cached = dict[key] as? NumberFormatter { return cached }
+        let formatter = NumberFormatter()
+        formatter.locale = locale
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = false
+        formatter.maximumFractionDigits = digits
+        dict[key] = formatter
+        return formatter
+    }
+
+    private static func exactFormatter(locale: Locale) -> NumberFormatter {
+        let key = "LLMUsage.NF.exact|\(locale.identifier)"
+        let dict = Thread.current.threadDictionary
+        if let cached = dict[key] as? NumberFormatter { return cached }
+        let formatter = NumberFormatter()
+        formatter.locale = locale
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = true
+        // Grouping follows the selected interface locale.
+        formatter.groupingSize = 3
+        formatter.maximumFractionDigits = 0
+        dict[key] = formatter
+        return formatter
+    }
+
+    private static func dayKeyFormatter(timezone: String) -> DateFormatter {
+        let tz = TimeZone(identifier: timezone) ?? TimeZone(secondsFromGMT: 0)!
+        let key = "LLMUsage.DF.dayKey|\(tz.identifier)"
+        let dict = Thread.current.threadDictionary
+        if let cached = dict[key] as? DateFormatter { return cached }
+        let formatter = DateFormatter()
+        formatter.locale = posix
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = tz
+        formatter.dateFormat = "yyyyMMdd"
+        dict[key] = formatter
+        return formatter
+    }
+
+    private static func dateFormatter(locale: Locale, timezone: String, includeTime: Bool) -> DateFormatter {
+        let tz = TimeZone(identifier: timezone)
+        let key = "LLMUsage.DF.date|\(locale.identifier)|\(tz?.identifier ?? "current:\(TimeZone.current.identifier)")|\(includeTime ? 1 : 0)"
+        let dict = Thread.current.threadDictionary
+        if let cached = dict[key] as? DateFormatter { return cached }
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.timeZone = tz
+        formatter.dateStyle = .medium
+        formatter.timeStyle = includeTime ? .short : .none
+        dict[key] = formatter
+        return formatter
+    }
+
+    private static func timeFormatter(locale: Locale) -> DateFormatter {
+        let key = "LLMUsage.DF.time|\(locale.identifier)|\(TimeZone.current.identifier)"
+        let dict = Thread.current.threadDictionary
+        if let cached = dict[key] as? DateFormatter { return cached }
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.timeStyle = .short
+        dict[key] = formatter
+        return formatter
+    }
+
     static func tokens(_ value: Int64, language: InterfaceLanguage? = nil) -> String {
         let number = Double(value)
         if value >= 999_950 { return trimmed(number / 1_000_000, digits: 2, language: language) + "M" }
@@ -10,22 +77,12 @@ enum UsageFormat {
         return String(value)
     }
     private static func trimmed(_ value: Double, digits: Int, language: InterfaceLanguage? = nil) -> String {
-        let formatter = NumberFormatter()
-        formatter.locale = (language?.locale ?? L10n.locale)
-        formatter.numberStyle = .decimal
-        formatter.usesGroupingSeparator = false
-        formatter.maximumFractionDigits = digits
+        let formatter = trimmedFormatter(locale: language?.locale ?? L10n.locale, digits: digits)
         return formatter.string(from: NSNumber(value: value)) ?? "0"
     }
     static func decimal(_ value: Double) -> String { trimmed(value, digits: 6) }
     static func exact(_ value: Int64, language: InterfaceLanguage? = nil) -> String {
-        let formatter = NumberFormatter()
-        formatter.locale = (language?.locale ?? L10n.locale)
-        formatter.numberStyle = .decimal
-        formatter.usesGroupingSeparator = true
-        // Grouping follows the selected interface locale.
-        formatter.groupingSize = 3
-        formatter.maximumFractionDigits = 0
+        let formatter = exactFormatter(locale: language?.locale ?? L10n.locale)
         return formatter.string(from: NSNumber(value: value)) ?? String(value)
     }
     static func cost(_ value: Double, language: InterfaceLanguage? = nil) -> String {
@@ -60,26 +117,13 @@ enum UsageFormat {
     }
     static func shortID(_ id: String) -> String { String(id.prefix(8)) }
     static func dayKey(_ date: Date, timezone: String = "UTC") -> String {
-        let formatter = DateFormatter()
-        formatter.locale = posix
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.timeZone = TimeZone(identifier: timezone) ?? TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyyMMdd"
-        return formatter.string(from: date)
+        dayKeyFormatter(timezone: timezone).string(from: date)
     }
     static func date(_ date: Date, timezone: String = TimeZone.current.identifier, includeTime: Bool = false, language: InterfaceLanguage? = nil) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = (language?.locale ?? L10n.locale)
-        formatter.timeZone = TimeZone(identifier: timezone)
-        formatter.dateStyle = .medium
-        formatter.timeStyle = includeTime ? .short : .none
-        return formatter.string(from: date)
+        dateFormatter(locale: language?.locale ?? L10n.locale, timezone: timezone, includeTime: includeTime).string(from: date)
     }
     static func time(_ date: Date, language: InterfaceLanguage? = nil) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = (language?.locale ?? L10n.locale)
-        formatter.timeStyle = .short
-        return formatter.string(from: date)
+        timeFormatter(locale: language?.locale ?? L10n.locale).string(from: date)
     }
     static func activity(_ session: UsageSession, timezone: String) -> String {
         guard let date = session.lastActivity else { return L10n.text("Время не указано") }

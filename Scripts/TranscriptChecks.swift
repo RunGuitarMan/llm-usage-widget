@@ -180,5 +180,27 @@ private struct TranscriptCheckFailure: Error, CustomStringConvertible { var desc
                 catch is TranscriptError { }
             }
         }
+        await check("Chat: Antigravity brain transcript_full.jsonl is discovered and decoded") {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let id = "c8403261-721c-4da9-baef-3133a7f0be62"
+            let logs = root.appendingPathComponent(".gemini/antigravity/brain/\(id)/.system_generated/logs")
+            try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+            let compact = #"{"type":"USER_INPUT","created_at":"2026-12-19T20:00:00Z","content":"short"}"# + "\n"
+            let full = [
+                #"{"type":"USER_INPUT","created_at":"2026-12-19T20:00:00Z","content":"Check Antigravity"}"#,
+                #"{"type":"PLANNER_RESPONSE","created_at":"2026-12-19T20:00:02Z","model":"gemini-4-carbon-high","thinking":"Inspecting","content":"Found it","tool_calls":[{"name":"run_command","args":{"CommandLine":"ls"}}]}"#,
+                #"{"type":"GENERIC","created_at":"2026-12-19T20:00:03Z","status":"DONE","exit_code":0,"content":"file.txt"}"#
+            ].joined(separator: "\n") + "\n"
+            try compact.write(to: logs.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+            try full.write(to: logs.appendingPathComponent("transcript_full.jsonl"), atomically: true, encoding: .utf8)
+            let target = UsageSession(id: "antigravity:" + id, models: ["gemini-4-carbon"], usage: .zero, agent: "antigravity", originalID: id)
+            let result = try await TranscriptService(home: root, environment: [:]).load(session: target)
+            try require(result.files.first?.lastPathComponent == "transcript_full.jsonl", "Compact transcript selected over full")
+            try require(result.events.map(\.kind) == [.user, .context, .assistant, .tool], "Unexpected Antigravity event kinds")
+            try require(result.events[0].text == "Check Antigravity" && result.events[2].text == "Found it"
+                && result.events[2].model == "gemini-4-carbon-high" && result.events[3].output == "file.txt",
+                "Antigravity message or tool output lost")
+        }
     }
 }

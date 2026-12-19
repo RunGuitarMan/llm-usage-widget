@@ -1,7 +1,7 @@
 import Foundation
 
 enum UsageUpdateMode: String, Codable, CaseIterable, Identifiable, Sendable {
-    case claudeOnly, allAgents
+    case allAgents, claudeOnly
     var id: String { rawValue }
     var title: String { self == .claudeOnly ? L10n.text("Только Claude") : L10n.text("Все агенты") }
 }
@@ -12,7 +12,7 @@ struct UsageDataContext: Codable, Equatable, Sendable {
     var customPath: String
     // Missing in old caches, whose unified Claude totals may be incorrect.
     // Synthesized decoding keeps that absence as nil, distinct from either new mode.
-    var updateMode: UsageUpdateMode? = .claudeOnly
+    var updateMode: UsageUpdateMode? = .allAgents
     var engineID: String? = nil
 
     /// Old engine results remain displayable, never reusable for a fresh calculation.

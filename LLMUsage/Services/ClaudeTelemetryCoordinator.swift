@@ -50,6 +50,7 @@ enum TelemetryText {
     private var startID = UUID()
     private var started = false
     private var timer: Task<Void, Never>?
+    private var statusExpiryTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
     private var changedSessions = Set<String>()
     var configured: Bool { defaults.bool(forKey: "telemetry.configured") }
@@ -88,15 +89,11 @@ enum TelemetryText {
         await refresh()
         if enabled { await startReceiver(allowAlternative: !configured) }
         timer = Task { [weak self] in
-            var nextCleanup = Date().addingTimeInterval(3600)
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(5)) } catch { return }
-                self?.clock = Date()
-                if Date() >= nextCleanup, let self {
-                    do { try await store.setRetention(retention); await refresh() }
-                    catch { failure = .storage }
-                    nextCleanup = Date().addingTimeInterval(3600)
-                }
+                do { try await Task.sleep(for: .seconds(3600)) } catch { return }
+                guard !Task.isCancelled, let self else { return }
+                do { try await self.store.setRetention(self.retention); await self.refresh() }
+                catch { self.failure = .storage }
             }
         }
     }
@@ -142,10 +139,11 @@ enum TelemetryText {
         }
     }
     func stopImmediately() {
-        startID = UUID(); store.gate.set(false); receiver?.stop(); receiver = nil; ready = false
+        startID = UUID(); statusExpiryTask?.cancel(); statusExpiryTask = nil
+        store.gate.set(false); receiver?.stop(); receiver = nil; ready = false
     }
     func shutdown() async {
-        stopImmediately(); timer?.cancel(); refreshTask?.cancel()
+        stopImmediately(); timer?.cancel(); statusExpiryTask?.cancel(); refreshTask?.cancel()
         try? await store.setCollecting(false)
     }
     func preparePreview() async {
@@ -203,6 +201,21 @@ enum TelemetryText {
             changedSessions.removeAll()
         }
     }
+    private func scheduleStatusExpiry() {
+        statusExpiryTask?.cancel()
+        statusExpiryTask = nil
+        guard enabled, failure == nil, ready, let last = snapshot.coverage.lastAPIEvent else { return }
+        let now = Date()
+        let elapsed = now.timeIntervalSince(last)
+        guard elapsed < 60 else { return }
+        let remaining = max(0.05, 60.05 - elapsed)
+        statusExpiryTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            self.clock = Date()
+        }
+    }
+
     func refresh() async {
         do {
             let next = try await store.snapshot()
@@ -212,8 +225,9 @@ enum TelemetryText {
                 sessionRevisions[sid, default: 0] += 1
             }
             snapshot = next; clock = Date()
+            scheduleStatusExpiry()
         }
-        catch { failure = (error as? TelemetryFailure) ?? .storage }
+        catch { failure = (error as? TelemetryFailure) ?? .storage; scheduleStatusExpiry() }
     }
     func setRetention(_ days: Int) async {
         do { try await store.setRetention(days); retention = days; defaults.set(days, forKey: "telemetry.retention"); await refresh() }
@@ -227,5 +241,5 @@ enum TelemetryText {
         } catch { failure = .storage }
     }
     func exportSessions(_ ids: Set<String>? = nil) { exportSessionIDs = ids; presentsExport = true }
-    deinit { timer?.cancel(); refreshTask?.cancel(); receiver?.stop() }
+    deinit { timer?.cancel(); statusExpiryTask?.cancel(); refreshTask?.cancel(); receiver?.stop() }
 }

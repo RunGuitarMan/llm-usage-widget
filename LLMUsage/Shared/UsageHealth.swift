@@ -215,8 +215,8 @@ enum UsageHealth {
                 default: guard problem.reference.day == scopedDay else { return false }
                 }
             }
-            return (includeHidden || status?.hiddenProblems?[problem.id] != problem.dismissalFingerprint)
-                && seen.insert(problem.id).inserted
+            let isHidden = !includeHidden && status?.hiddenProblems?[problem.id].map({ $0 == problem.dismissalFingerprint }) == true
+            return !isHidden && seen.insert(problem.id).inserted
         }.sorted {
             let left = UsageProblemKind.allCases.firstIndex(of: $0.reference.kind)!
             let right = UsageProblemKind.allCases.firstIndex(of: $1.reference.kind)!

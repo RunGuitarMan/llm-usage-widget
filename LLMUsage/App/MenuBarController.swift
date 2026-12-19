@@ -9,6 +9,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
     private let openRoute: (UsageRoute) -> Void
     private let statusItem: NSStatusItem
     private let popover: NSPopover
+    private var host: NSHostingController<MenuBarPopoverRootView>?
     private var subscriptions = Set<AnyCancellable>()
     private var keyMonitor: Any?
 
@@ -32,17 +33,18 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
             button.setAccessibilityLabel("LLM Usage")
         }
 
-        let host = NSHostingController(rootView: MenuBarUsageView(
+        let hostingController = NSHostingController(rootView: MenuBarPopoverRootView(
+            isActive: false,
             store: store,
             openRoute: { [weak self] route in self?.open(route) },
             close: { [weak self] in self?.popover.performClose(nil) }
         ))
-        host.sizingOptions = [.preferredContentSize]
+        hostingController.sizingOptions = [.preferredContentSize]
+        host = hostingController
         popover.behavior = .transient
         popover.animates = true
         popover.delegate = self
-        popover.contentViewController = host
-        popover.contentSize = host.view.fittingSize
+        popover.contentViewController = hostingController
 
         store.$todaySnapshot.combineLatest(store.$compactMenuBar, store.$interfaceLanguage)
             .receive(on: RunLoop.main)
@@ -110,9 +112,23 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
     @objc private func openOverview() { open(.overview) }
     @objc private func openSettings() { open(.settings) }
 
+    private func setPopoverRootActive(_ active: Bool) {
+        guard let host else { return }
+        host.rootView = MenuBarPopoverRootView(
+            isActive: active,
+            store: store,
+            openRoute: { [weak self] route in self?.open(route) },
+            close: { [weak self] in self?.popover.performClose(nil) }
+        )
+    }
+
     @objc
     func showPopover() {
         guard !popover.isShown, let button = statusItem.button else { return }
+        setPopoverRootActive(true)
+        if let host {
+            popover.contentSize = host.view.fittingSize
+        }
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         button.highlight(true)
         popover.contentViewController?.view.window?.makeKey()
@@ -125,6 +141,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
     }
 
     func popoverDidClose(_ notification: Notification) {
+        setPopoverRootActive(false)
         statusItem.button?.highlight(false)
         updateLabel(snapshot: store.todaySnapshot, compact: store.compactMenuBar)
         removeKeyMonitor()
@@ -163,7 +180,9 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
     }
 
     func tearDown() {
+        setPopoverRootActive(false)
         popover.close()
+        host = nil
         removeKeyMonitor()
         subscriptions.removeAll()
         NSStatusBar.system.removeStatusItem(statusItem)
