@@ -75,7 +75,7 @@ import AppKit
     @discardableResult static func bounds(_ view: NSView, in host: NSView) throws -> Int {
         guard !view.isHiddenOrHasHiddenAncestor else { return 0 }
         var count = 0
-        if view is NSSplitView || view is NSScrollView || view is NSSearchField {
+        if view is NSSplitView || view is NSScrollView || view is NSSearchField || view is NSSegmentedControl {
             let rect = view.convert(view.bounds, to: host)
             try require(rect.minX >= -1 && rect.maxX <= host.bounds.width + 1,
                         "\(type(of: view)) escapes production window: \(rect), width \(host.bounds.width)")

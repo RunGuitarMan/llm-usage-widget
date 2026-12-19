@@ -160,10 +160,11 @@ struct SessionChatView: View {
                         SourceBadge(source: session.sourceID)
                     }
                     HStack(spacing: 6) {
-                        Text(session.projectPath.map { ($0 as NSString).lastPathComponent } ?? session.modelLabel).lineLimit(1)
-                        Text("·")
-                        Text(session.shortID).font(.system(size: 11, design: .monospaced))
-                        if isDemo { Text(L10n.text("· Демо")) }
+                        Text(session.projectPath.map { ($0 as NSString).lastPathComponent } ?? session.modelLabel)
+                            .lineLimit(1).truncationMode(.middle)
+                        Text("·").fixedSize()
+                        Text(session.shortID).font(.system(size: 11, design: .monospaced)).fixedSize()
+                        if isDemo { Text(L10n.text("· Демо")).fixedSize() }
                     }.font(.system(size: 12)).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 12)
@@ -204,16 +205,22 @@ struct SessionChatView: View {
                     .help(L10n.text("Закрыть чат · Esc")).accessibilityLabel(L10n.text("Закрыть чат"))
             }
             if let transcript = reader.transcript {
-                HStack(spacing: 12) {
-                    Picker(L10n.text("Раздел чата"), selection: $view) {
-                        ForEach(TranscriptAnalysisTab.allCases) { tab in Text(tab.title).tag(tab) }
-                    }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 340)
-                    Spacer(minLength: 8)
-                    if day != nil {
-                        Picker(L10n.text("Период"), selection: $scope) {
-                            ForEach(TranscriptScope.allCases) { scope in Text(scope.title).tag(scope) }
-                        }.pickerStyle(.segmented).labelsHidden().frame(width: 235)
+                let tabOptions = TranscriptAnalysisTab.allCases.map { ($0, $0.title) }
+                let scopeOptions = TranscriptScope.allCases.map { ($0, $0.title) }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) {
+                        FittedSegmentedPicker(accessibilityLabel: L10n.text("Раздел чата"), options: tabOptions, selection: $view)
+                        Spacer(minLength: 12)
+                        if day != nil {
+                            FittedSegmentedPicker(accessibilityLabel: L10n.text("Период"), options: scopeOptions, selection: $scope)
+                        }
                     }
+                    VStack(alignment: .leading, spacing: 8) {
+                        FittedSegmentedPicker(accessibilityLabel: L10n.text("Раздел чата"), options: tabOptions, selection: $view)
+                        if day != nil {
+                            FittedSegmentedPicker(accessibilityLabel: L10n.text("Период"), options: scopeOptions, selection: $scope)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if let summary = results.value.analysis {
                     TranscriptMetricsView(summary: summary, transcript: transcript, expected: scope == .day ? session.usage.reported : nil,
@@ -237,7 +244,7 @@ struct SessionChatView: View {
             SessionSearchField(text: $search, focusRequest: searchFocusRequest, placeholder: L10n.text("Найти в сообщениях и действиях"))
                 .frame(maxWidth: .infinity).frame(height: 28)
             if view == .chat {
-                if filter != .all { Text(filter.title).font(.system(size: 11)).foregroundStyle(.secondary) }
+                if filter != .all { Text(filter.title).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).fixedSize() }
                 Menu {
                     Picker(L10n.text("События"), selection: $filter) {
                         ForEach(TranscriptEventFilter.allCases) { value in Text(value.title).tag(value) }
@@ -511,10 +518,22 @@ struct SessionChatView: View {
         Label(text, systemImage: "info.circle").font(.system(size: 12)).foregroundStyle(.secondary)
     }
     private func time(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = L10n.locale
-        formatter.timeZone = TimeZone(identifier: timezone)
-        formatter.setLocalizedDateFormatFromTemplate(scope == .day ? "j:mm:ss" : "d MMM j:mm:ss")
+        let template = scope == .day ? "j:mm:ss" : "d MMM j:mm:ss"
+        let locale = L10n.locale
+        let tz = TimeZone(identifier: timezone)
+        let key = "LLMUsage.DF.chatTime|\(locale.identifier)|\(tz?.identifier ?? "current:\(TimeZone.current.identifier)")|\(template)"
+        let dict = Thread.current.threadDictionary
+        let formatter: DateFormatter
+        if let cached = dict[key] as? DateFormatter {
+            formatter = cached
+        } else {
+            let created = DateFormatter()
+            created.locale = locale
+            created.timeZone = tz
+            created.setLocalizedDateFormatFromTemplate(template)
+            dict[key] = created
+            formatter = created
+        }
         return formatter.string(from: date)
     }
     private func copy(_ text: String) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string) }
@@ -547,6 +566,80 @@ struct SessionChatView: View {
                         try transcript.exportText.write(to: url, atomically: true, encoding: .utf8)
                     }.value
                 } catch { reader.error = L10n.text("Не удалось сохранить историю: \(error.localizedDescription)") }
+            }
+        }
+    }
+}
+
+/// Native AppKit segmented control with `.fit` segment widths so short labels
+/// do not inflate to the widest tab and intrinsic width is reported accurately
+/// to SwiftUI (`ViewThatFits` / `HStack`) without horizontal overflow.
+private struct FittedSegmentedPicker<Option: Hashable>: NSViewRepresentable {
+    var accessibilityLabel: String
+    var options: [(value: Option, title: String)]
+    @Binding var selection: Option
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    func makeNSView(context: Context) -> NSSegmentedControl {
+        let control = NSSegmentedControl()
+        control.trackingMode = .selectOne
+        control.segmentStyle = .automatic
+        control.segmentDistribution = .fit
+        control.target = context.coordinator
+        control.action = #selector(Coordinator.changed(_:))
+        control.setContentHuggingPriority(.required, for: .horizontal)
+        control.setContentCompressionResistancePriority(.required, for: .horizontal)
+        apply(to: control)
+        return control
+    }
+
+    func updateNSView(_ control: NSSegmentedControl, context: Context) {
+        context.coordinator.parent = self
+        apply(to: control)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSSegmentedControl, context: Context) -> CGSize? {
+        nsView.fittingSize
+    }
+
+    private func apply(to control: NSSegmentedControl) {
+        var needsSizeInvalidation = false
+        if control.segmentCount != options.count {
+            control.segmentCount = options.count
+            needsSizeInvalidation = true
+        }
+        for (index, option) in options.enumerated() {
+            if control.label(forSegment: index) != option.title {
+                control.setLabel(option.title, forSegment: index)
+                control.setWidth(0, forSegment: index)
+                needsSizeInvalidation = true
+            }
+        }
+        if control.accessibilityLabel() != accessibilityLabel {
+            control.setAccessibilityLabel(accessibilityLabel)
+        }
+        if let selectedIndex = options.firstIndex(where: { $0.value == selection }),
+           control.selectedSegment != selectedIndex {
+            control.selectedSegment = selectedIndex
+        }
+        if needsSizeInvalidation {
+            control.invalidateIntrinsicContentSize()
+            control.needsLayout = true
+            control.layoutSubtreeIfNeeded()
+        }
+    }
+
+    final class Coordinator: NSObject {
+        var parent: FittedSegmentedPicker
+        init(parent: FittedSegmentedPicker) { self.parent = parent }
+
+        @objc func changed(_ sender: NSSegmentedControl) {
+            let idx = sender.selectedSegment
+            guard parent.options.indices.contains(idx) else { return }
+            let chosen = parent.options[idx].value
+            if parent.selection != chosen {
+                parent.selection = chosen
             }
         }
     }
@@ -586,9 +679,11 @@ private struct TranscriptToolInspector: View {
         VStack(alignment: .leading, spacing: 10) {
             Divider()
             HStack(spacing: 10) {
-                Picker(L10n.text("Данные вызова"), selection: $section) {
-                    ForEach(Section.allCases) { value in Text(value.title).tag(value) }
-                }.pickerStyle(.segmented).labelsHidden().frame(width: 245)
+                FittedSegmentedPicker(
+                    accessibilityLabel: L10n.text("Данные вызова"),
+                    options: Section.allCases.map { ($0, $0.title) },
+                    selection: $section
+                )
                 Spacer(minLength: 8)
                 Button { copy(content) } label: { Image(systemName: "doc.on.doc").frame(width: 20, height: 20) }
                     .help(L10n.text("Скопировать: \(section.title)")).accessibilityLabel(L10n.text("Скопировать: \(section.title)"))
