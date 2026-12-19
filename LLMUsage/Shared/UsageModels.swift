@@ -184,26 +184,29 @@ enum ModelProvider: String, CaseIterable, Sendable {
         // Whole family prefixes support router/author namespaces and Bedrock IDs.
         // Numeric suffixes also cover compact identifiers such as glm4.7 and qwen3.
         let modelName = String(name.split(separator: "/", omittingEmptySubsequences: false).last ?? "")
-        return families.first { modelName.range(of: $0.pattern, options: .regularExpression) != nil }?.provider ?? .custom
+        let range = NSRange(modelName.startIndex..., in: modelName)
+        return families.first { $0.regex.firstMatch(in: modelName, range: range) != nil }?.provider ?? .custom
     }
 
-    private static let families: [(provider: Self, pattern: String)] = [
-        (.anthropic, #"(?:^|[/.:])(?:claude|opus|sonnet|haiku)(?:$|[-_.])"#),
-        (.openai, #"(?:^|[/.:])(?:gpt|chatgpt|o[1-9][0-9]*)(?:$|[-_.])"#),
-        (.google, #"(?:^|[/.:])(?:gemini|gemma)(?:$|[-_.])"#),
-        (.zai, #"(?:^|[/.:])(?:glm|chatglm)(?:$|[-_.]|[0-9])"#),
-        (.deepseek, #"(?:^|[/.:])deepseek(?:$|[-_.])"#),
-        (.qwen, #"(?:^|[/.:])qwen(?:$|[-_.]|[0-9])"#),
-        (.moonshot, #"(?:^|[/.:])(?:kimi|moonshot)(?:$|[-_.])"#),
-        (.minimax, #"(?:^|[/.:])minimax(?:$|[-_.])"#),
-        (.mistral, #"(?:^|[/.:])(?:mistral|mixtral|ministral|codestral|devstral|magistral|pixtral)(?:$|[-_.])"#),
-        (.meta, #"(?:^|[/.:])llama(?:$|[-_.]|[0-9])"#)
+    private static let families: [(provider: Self, regex: NSRegularExpression)] = [
+        (.anthropic, try! NSRegularExpression(pattern: #"(?:^|[/.:])(?:claude|opus|sonnet|haiku)(?:$|[-_.])"#)),
+        (.openai, try! NSRegularExpression(pattern: #"(?:^|[/.:])(?:gpt|chatgpt|o[1-9][0-9]*)(?:$|[-_.])"#)),
+        (.google, try! NSRegularExpression(pattern: #"(?:^|[/.:])(?:gemini|gemma)(?:$|[-_.])"#)),
+        (.zai, try! NSRegularExpression(pattern: #"(?:^|[/.:])(?:glm|chatglm)(?:$|[-_.]|[0-9])"#)),
+        (.deepseek, try! NSRegularExpression(pattern: #"(?:^|[/.:])deepseek(?:$|[-_.])"#)),
+        (.qwen, try! NSRegularExpression(pattern: #"(?:^|[/.:])qwen(?:$|[-_.]|[0-9])"#)),
+        (.moonshot, try! NSRegularExpression(pattern: #"(?:^|[/.:])(?:kimi|moonshot)(?:$|[-_.])"#)),
+        (.minimax, try! NSRegularExpression(pattern: #"(?:^|[/.:])minimax(?:$|[-_.])"#)),
+        (.mistral, try! NSRegularExpression(pattern: #"(?:^|[/.:])(?:mistral|mixtral|ministral|codestral|devstral|magistral|pixtral)(?:$|[-_.])"#)),
+        (.meta, try! NSRegularExpression(pattern: #"(?:^|[/.:])llama(?:$|[-_.]|[0-9])"#))
     ]
 }
 
 /// Exact, case-insensitive model-name overrides take precedence over provider defaults.
 struct ModelExclusionPolicy: Codable, Equatable, Sendable {
     var overrides: [String: Bool] = [:] // true means include tokens and cost
+    private static let excludedVendors: Set<String> = ["zai", "z-ai", "z.ai", "zhipu", "zhipuai"]
+    private static let glmRegex = try! NSRegularExpression(pattern: #"^glm(?:$|[-_.]?[0-9])"#)
 
     static func key(_ model: String) -> String { model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
 
@@ -211,9 +214,9 @@ struct ModelExclusionPolicy: Codable, Equatable, Sendable {
         let name = Self.key(model)
         if let included = overrides[name] { return included }
         let parts = name.split(whereSeparator: { $0 == "/" || $0 == ":" }).map(String.init)
-        if parts.contains(where: { ["zai", "z-ai", "z.ai", "zhipu", "zhipuai"].contains($0) }) { return false }
+        if parts.contains(where: { Self.excludedVendors.contains($0) }) { return false }
         let modelName = parts.last ?? name
-        return modelName.range(of: #"^glm(?:$|[-_.]?[0-9])"#, options: .regularExpression) == nil
+        return Self.glmRegex.firstMatch(in: modelName, range: NSRange(modelName.startIndex..., in: modelName)) == nil
     }
 }
 

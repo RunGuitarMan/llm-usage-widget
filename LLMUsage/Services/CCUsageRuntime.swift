@@ -1,5 +1,24 @@
 import Foundation
 import CryptoKit
+import Darwin
+
+enum HexDigest {
+    private static let table: [UInt8] = Array("0123456789abcdef".utf8)
+
+    static func encode<S: Sequence>(_ bytes: S) -> String where S.Element == UInt8 {
+        var output: [UInt8] = []
+        output.reserveCapacity(64)
+        for byte in bytes {
+            output.append(table[Int(byte >> 4)])
+            output.append(table[Int(byte & 0x0f)])
+        }
+        return String(decoding: output, as: UTF8.self)
+    }
+
+    static func sha256(_ data: Data) -> String {
+        encode(SHA256.hash(data: data))
+    }
+}
 
 struct CCUsageManifest: Codable, Equatable, Sendable {
     var schemaVersion: Int
@@ -49,6 +68,18 @@ actor CCUsageRuntime {
     private let authorized: @Sendable () -> Bool
     private var suspended = false
     private var active = 0
+    private var verifiedIdentity: VerifiedIdentity?
+
+    struct VerifiedIdentity: Equatable, Sendable {
+        var path: String
+        var dev: dev_t
+        var ino: ino64_t
+        var size: off_t
+        var mtimeSec: Int
+        var mtimeNsec: Int
+        var sha256: String
+        var version: String
+    }
 
     init(executable: URL? = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ccusage"),
          manifest: CCUsageManifest? = .bundled,
@@ -64,23 +95,31 @@ actor CCUsageRuntime {
         active += 1
         defer { active -= 1 }
         guard let executable, let manifest else { throw UsageError.runtimeUnavailable }
-        try Self.verify(executable, manifest: manifest)
-        let output = try await ProcessRunner(timeout: 10, maximumBytes: 16_384)
-            .run(executable: executable, arguments: ["--version"], environment: Self.environment())
-        guard String(decoding: output.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            == "ccusage \(manifest.version)" else { throw UsageError.runtimeUnavailable }
+        let identity = try Self.verify(executable, manifest: manifest)
+        if verifiedIdentity != identity {
+            let output = try await ProcessRunner(timeout: 10, maximumBytes: 16_384)
+                .run(executable: executable, arguments: ["--version"], environment: Self.environment())
+            guard String(decoding: output.stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                == "ccusage \(manifest.version)" else { throw UsageError.runtimeUnavailable }
+            verifiedIdentity = identity
+        }
         try Task.checkCancellation()
         guard authorized(), !suspended else { throw UsageError.maintenanceInProgress }
         return try await operation(executable)
     }
 
-    static func verify(_ executable: URL, manifest: CCUsageManifest) throws {
-        let values = try executable.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-        guard values.isRegularFile == true, values.isSymbolicLink != true,
-              (values.fileSize ?? 0) > 0, (values.fileSize ?? 0) < 64 * 1_024 * 1_024,
+    @discardableResult
+    static func verify(_ executable: URL, manifest: CCUsageManifest) throws -> VerifiedIdentity {
+        var st = stat()
+        guard lstat(executable.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size > 0, st.st_size < 64 * 1_024 * 1_024,
               FileManager.default.isExecutableFile(atPath: executable.path) else { throw UsageError.runtimeUnavailable }
-        let digest = SHA256.hash(data: try Data(contentsOf: executable)).map { String(format: "%02x", $0) }.joined()
+        let digest = HexDigest.sha256(try Data(contentsOf: executable, options: .mappedIfSafe))
         guard digest == manifest.binarySHA256 else { throw UsageError.runtimeUnavailable }
+        return .init(path: executable.path, dev: st.st_dev, ino: st.st_ino, size: st.st_size,
+                     mtimeSec: st.st_mtimespec.tv_sec, mtimeNsec: st.st_mtimespec.tv_nsec,
+                     sha256: manifest.binarySHA256, version: manifest.version)
     }
 
     /// Keep user data/configuration locations, but do not resolve executable wrappers.
@@ -91,6 +130,7 @@ actor CCUsageRuntime {
         }
         environment["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
         environment["NO_COLOR"] = "1"
+        environment["CCUSAGE_HTTP_CACHE_TTL_SECS"] = "3600"
         return environment
     }
 

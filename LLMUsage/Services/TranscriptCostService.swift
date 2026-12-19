@@ -1,26 +1,89 @@
 import Foundation
 import CryptoKit
 
+private final class PricingArchiveMemo: @unchecked Sendable {
+    struct LookupKey: Hashable {
+        var directory: String
+        var configuration: Data
+        var codexTier: String
+        var engineID: String?
+    }
+    struct Entry {
+        var key: String
+        var byteCount: Int
+    }
+    private let lock = NSLock()
+    private var entries: [LookupKey: Entry] = [:]
+
+    func get(_ key: LookupKey) -> Entry? {
+        lock.lock(); defer { lock.unlock() }
+        return entries[key]
+    }
+
+    func set(_ key: LookupKey, entry: Entry) {
+        lock.lock(); defer { lock.unlock() }
+        if entries.count >= 32 { entries.removeAll(keepingCapacity: true) }
+        entries[key] = entry
+    }
+}
+
 /// Only tariff options are archived. Source paths, credentials and arbitrary
 /// CLI options never travel into an isolated per-request calculation.
 struct TranscriptPricingArchive: Sendable {
+    private static let memo = PricingArchiveMemo()
+    private static let maximumRetainedReceipts = 16
+
     var directory = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/LLMUsage/Pricing/Reports", isDirectory: true)
 
     func save(configuration: Data, environment: [String: String] = [:], engineID: String? = nil) throws -> String {
+        let codexTier = Self.codexFallbackTier(environment: environment)
+        let lookup = PricingArchiveMemo.LookupKey(directory: directory.path, configuration: configuration,
+                                                  codexTier: codexTier, engineID: engineID)
+        if let cached = Self.memo.get(lookup) {
+            let existing = directory.appendingPathComponent(cached.key + ".json")
+            if (try? existing.resourceValues(forKeys: [.fileSizeKey]).fileSize) == cached.byteCount {
+                return cached.key
+            }
+        }
         var archive = try Self.configurations(configuration: configuration, environment: environment)
         archive["_engineID"] = engineID
         let data = try JSONSerialization.data(withJSONObject: archive, options: [.sortedKeys])
-        let key = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let key = HexDigest.sha256(data)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let file = directory.appendingPathComponent(key + ".json")
         // Existence alone cannot guarantee that a content-addressed receipt is intact.
+        var wroteNewFile = false
         if (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) != data.count
             || (try? Data(contentsOf: file)) != data {
             try data.write(to: file, options: .atomic)
+            wroteNewFile = true
+        }
+        Self.memo.set(lookup, entry: .init(key: key, byteCount: data.count))
+        if wroteNewFile {
+            Self.pruneOldReceipts(in: directory, keeping: key)
         }
         return key
+    }
+
+    private static func pruneOldReceipts(in directory: URL, keeping activeKey: String) {
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey]
+        ) else { return }
+        let receipts = urls.filter {
+            $0.pathExtension == "json" && $0.deletingPathExtension().lastPathComponent != activeKey
+                && ((try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true)
+        }
+        guard receipts.count >= maximumRetainedReceipts else { return }
+        let ordered = receipts.sorted {
+            let left = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let right = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return left > right
+        }
+        for stale in ordered.dropFirst(maximumRetainedReceipts - 1) {
+            try? FileManager.default.removeItem(at: stale)
+        }
     }
 
     static func configurations(configuration: Data, environment: [String: String] = [:]) throws -> [String: Any] {
@@ -76,7 +139,7 @@ struct TranscriptPricingArchive: Sendable {
         let file = directory.appendingPathComponent(key + ".json")
         guard (try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) <= ClaudePricingCache.maximumBytes else { throw UsageError.outputTooLarge }
         let data = try Data(contentsOf: file)
-        guard SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == key,
+        guard HexDigest.sha256(data) == key,
               let root = try JSONSerialization.jsonObject(with: data) as? [String: Any], let config = root[source] else { throw URLError(.cannotParseResponse) }
         if let expectedEngineID, root["_engineID"] as? String != expectedEngineID {
             throw UsageError.runtimeUnavailable
@@ -120,7 +183,7 @@ struct TranscriptCostService: Sendable {
         } else {
             // Old snapshots have no tariff receipt. They remain readable, but a
             // calculation at today's rates cannot claim to verify an old report.
-            let prices = try await ClaudePricingCache(includeTranscriptModels: true).refresh()
+            let prices = try await ClaudePricingCache.sharedTranscript.refresh()
             let config = try CCUsagePricingConfiguration.contents(prices: prices, environment: (runtime == nil ? ProcessRunner.environment(for: executable) : CCUsageRuntime.environment()))
             let key = try archive.save(configuration: config, environment: (runtime == nil ? ProcessRunner.environment(for: executable) : CCUsageRuntime.environment()), engineID: runtime == nil ? nil : CCUsageManifest.bundled?.engineID)
             configuration = try archive.configuration(key: key, source: source)

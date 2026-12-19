@@ -1,5 +1,7 @@
+import AppKit
 import SwiftUI
 import ServiceManagement
+import UniformTypeIdentifiers
 
 struct UsageSettingsView: View {
     @ObservedObject var store: UsageStore
@@ -8,6 +10,8 @@ struct UsageSettingsView: View {
     @State private var showStorage = false
     @State private var budgetText = ""
     @State private var budgetError = false
+    @State private var watchdogRevision = 0
+    @State private var watchdogError: String?
     private var appVersion: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev" }
     private var versionLabel: String {
         if Bundle.main.object(forInfoDictionaryKey: "UsageUpdateChannel") as? String == "release" {
@@ -139,6 +143,8 @@ struct UsageSettingsView: View {
                     }
                     Text(L10n.text("macOS сама планирует обновления WidgetKit. Виджет может перерисовываться позже, чем приложение получает данные."))
                         .font(.caption).foregroundStyle(.secondary)
+                    Divider()
+                    performanceDiagnosticsRows
                 }
             }
             .id("usage-storage")
@@ -174,6 +180,57 @@ struct UsageSettingsView: View {
                 proxy.scrollTo("usage-storage", anchor: .top)
             }
         }
+        }
+    }
+
+    private var performanceDiagnosticsRows: some View {
+        let _ = watchdogRevision
+        let _ = store.todaySnapshot?.generatedAt
+        let allowDisk = !store.isDemo && !store.isManualReview
+        let summary = PerformanceWatchdog.shared.summary(allowDiskLoad: allowDisk)
+        let footprintLabel = String(format: "%.1f", locale: L10n.locale, summary.currentFootprintMB)
+        let lastCycleLabel: String
+        if let last = summary.lastSample {
+            let durationText = String(format: "%.0f", locale: L10n.locale, last.durationMS)
+            let cpuText = String(format: "%.0f", locale: L10n.locale, last.selfCPUMS + last.childrenCPUMS)
+            lastCycleLabel = L10n.text("\(durationText) мс · CPU \(cpuText) мс · CLI ×\(String(last.subprocessCount))")
+        } else {
+            lastCycleLabel = "—"
+        }
+        return Group {
+            LabeledContent(L10n.text("Память процесса"), value: L10n.text("\(footprintLabel) МБ"))
+            LabeledContent(L10n.text("Последний цикл обновления"), value: lastCycleLabel)
+            LabeledContent(L10n.text("Замедления и пики ресурсов"), value: String(summary.anomalyCount))
+            if let watchdogError {
+                Text(watchdogError).font(.caption).foregroundStyle(.orange)
+            }
+            HStack {
+                Button(L10n.text("Сохранить отчёт производительности…")) { savePerformanceReport() }
+                if summary.sampleCount > 0 || summary.anomalyCount > 0 {
+                    Button(L10n.text("Сбросить метрики")) {
+                        PerformanceWatchdog.shared.reset(clearDisk: allowDisk)
+                        watchdogError = nil
+                        watchdogRevision += 1
+                    }
+                }
+            }
+            Text(L10n.text("Отчёт производительности содержит только длительность фаз, время CPU, объём памяти и обезличенные символы стека при задержках UI — без путей, ID сессий и текстов."))
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func savePerformanceReport() {
+        watchdogError = nil
+        let allowDisk = !store.isDemo && !store.isManualReview
+        do {
+            let data = try PerformanceWatchdog.shared.exportJSON(appVersion: appVersion, allowDiskLoad: allowDisk)
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [.json]
+            panel.nameFieldStringValue = "llmusage-performance.json"
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            try data.write(to: url, options: .atomic)
+        } catch {
+            watchdogError = L10n.text("Не удалось сохранить отчёт производительности.")
         }
     }
 

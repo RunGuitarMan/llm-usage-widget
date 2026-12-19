@@ -48,15 +48,58 @@ struct TelemetrySnapshot: Sendable {
     init(sessions: [String: [ClaudeTelemetryEvent]] = [:], coverage: TelemetryCoverage = .init(), bytes: Int = 0) {
         self.sessions = sessions; self.coverage = coverage; self.bytes = bytes
         summaries = sessions.compactMap { id, events in
-            guard let first = events.map(\.date).min(), let last = events.map(\.date).max(), let received = events.map(\.receivedAt).max() else { return nil }
-            return TelemetrySessionSummary(id: id, first: first, last: last, lastReceived: received, events: events.count,
-                requests: events.filter { $0.kind == .apiRequest }.count, errors: events.filter { $0.kind == .apiError }.count,
-                conflicts: Self.conflictingKeys(events).count, models: Array(Set(events.compactMap(\.model))).sorted())
+            Self.makeSummary(id: id, events: events)
         }.sorted { $0.last > $1.last }
     }
+    init(sessions: [String: [ClaudeTelemetryEvent]], coverage: TelemetryCoverage, bytes: Int, summaries: [TelemetrySessionSummary]) {
+        self.sessions = sessions
+        self.coverage = coverage
+        self.bytes = bytes
+        self.summaries = summaries
+    }
+    static func makeSummary(id: String, events: [ClaudeTelemetryEvent]) -> TelemetrySessionSummary? {
+        guard !events.isEmpty else { return nil }
+        var first = events[0].date
+        var last = first
+        var received = events[0].receivedAt
+        var requests = 0
+        var errors = 0
+        var models = Set<String>()
+        for event in events {
+            let d = event.date
+            if d < first { first = d }
+            if d > last { last = d }
+            if event.receivedAt > received { received = event.receivedAt }
+            if event.kind == .apiRequest { requests += 1 }
+            else if event.kind == .apiError { errors += 1 }
+            if let model = event.model { models.insert(model) }
+        }
+        return TelemetrySessionSummary(
+            id: id,
+            first: first,
+            last: last,
+            lastReceived: received,
+            events: events.count,
+            requests: requests,
+            errors: errors,
+            conflicts: Self.conflictingKeys(events).count,
+            models: models.sorted()
+        )
+    }
     static func conflictingKeys(_ events: [ClaudeTelemetryEvent]) -> Set<String> {
-        let groups = Dictionary(grouping: events.filter { $0.callKey != nil }, by: { $0.callKey! })
-        return Set(groups.filter { _, rows in Set(rows.map(\.fingerprint)).count > 1 }.keys)
+        guard events.count > 1 else { return [] }
+        var seenFingerprintByKey: [String: String] = [:]
+        var conflicts = Set<String>()
+        for event in events {
+            guard let key = event.callKey, !conflicts.contains(key) else { continue }
+            let fp = event.fingerprint
+            if let existing = seenFingerprintByKey[key] {
+                if existing != fp { conflicts.insert(key) }
+            } else {
+                seenFingerprintByKey[key] = fp
+            }
+        }
+        return conflicts
     }
 }
 
@@ -76,6 +119,10 @@ actor ClaudeTelemetryStore {
     private var loaded = false
     private var sessions: [String: [ClaudeTelemetryEvent]] = [:]
     private var fingerprints: [String: Set<String>] = [:]
+    private var summariesBySession: [String: TelemetrySessionSummary] = [:]
+    private var summaryDataBySession: [String: Data] = [:]
+    private var summaryBytesTotal = 0
+    private var eventBytesTotal = 0
     private var coverage = TelemetryCoverage()
     private var byteCounts: [String: Int] = [:]
     private let failWrite: @Sendable () throws -> Void
@@ -108,7 +155,9 @@ actor ClaudeTelemetryStore {
                       Self.valid(event), event.sessionID == sid else { coverage.corrupted += 1; damaged = true; continue }
                 if keys.insert(event.fingerprint).inserted { events.append(event) }
             }
-            sessions[sid] = events; fingerprints[sid] = keys; byteCounts[sid] = data.count
+            setByteCount(data.count, for: sid)
+            sessions[sid] = events; fingerprints[sid] = keys
+            try updateSummaryCache(for: sid)
             if damaged {
                 coverage.reasons.insert("corrupt_or_truncated_events")
                 // Never append to a torn record or preserve unknown fields from disk.
@@ -125,8 +174,8 @@ actor ClaudeTelemetryStore {
             coverage.reasons.insert("activity_recovered_from_events")
         }
         loaded = true
-        try maintain(now: Date())
-        try saveMetadata()
+        _ = try maintain(now: Date())
+        try saveMetadata(dirtySessions: nil)
     }
     private static func valid(_ event: ClaudeTelemetryEvent) -> Bool {
         guard event.schemaVersion == 1, ClaudeTelemetrySanitizer.session(event.sessionID) != nil,
@@ -148,7 +197,7 @@ actor ClaudeTelemetryStore {
             coverage.intervals[coverage.intervals.count - 1].end = now
         }
         if coverage.intervals.count > 512 { coverage.intervals.removeFirst(coverage.intervals.count - 512); coverage.reasons.insert("older_intervals_pruned") }
-        if FileManager.default.fileExists(atPath: directory.path) { try saveMetadata() }
+        if FileManager.default.fileExists(atPath: directory.path) { try saveMetadata(dirtySessions: []) }
         if enabled { gate.set(true) }
     }
     @discardableResult
@@ -158,6 +207,7 @@ actor ClaudeTelemetryStore {
             try failWrite()
             try TelemetryFiles.createDirectory(directory)
             var accepted = 0
+            var dirtySessions = Set<String>()
             for (sid, incoming) in Dictionary(grouping: batch.events, by: \.sessionID) {
                 guard incoming.allSatisfy(Self.valid) else { throw TelemetryFailure.invalidJSON }
                 var keys = fingerprints[sid] ?? []
@@ -167,7 +217,10 @@ actor ClaudeTelemetryStore {
                     try persist(sid, events)
                     // Update memory after the durable event commit even if a later
                     // metadata write fails. A retried OTLP batch remains idempotent.
-                    sessions[sid] = events; fingerprints[sid] = keys; accepted += unique.count
+                    sessions[sid] = events; fingerprints[sid] = keys
+                    try updateSummaryCache(for: sid)
+                    dirtySessions.insert(sid)
+                    accepted += unique.count
                 }
             }
             coverage.ignored += batch.ignored; coverage.rejected += batch.rejected; coverage.unmatched += batch.unmatched
@@ -175,55 +228,94 @@ actor ClaudeTelemetryStore {
             if !batch.events.isEmpty { coverage.lastAPIEvent = now }
             if batch.rejected + batch.unmatched > 0 { coverage.reasons.insert("rejected_or_unattributed_events") }
             coverage.lastWrite = now
-            try maintain(now: now)
-            try saveMetadata()
+            dirtySessions.formUnion(try maintain(now: now))
+            try saveMetadata(dirtySessions: dirtySessions)
             return accepted
         }
     }
     func rejectPacket() throws {
         try load()
         try gate.withOpen {
-            coverage.rejected += 1; coverage.reasons.insert("rejected_packets"); try saveMetadata()
+            coverage.rejected += 1; coverage.reasons.insert("rejected_packets"); try saveMetadata(dirtySessions: [])
         }
     }
     func snapshot() throws -> TelemetrySnapshot {
         try load()
-        return .init(sessions: sessions, coverage: coverage, bytes: try storageBytes())
+        let orderedSummaries = summariesBySession.values.sorted { $0.last > $1.last }
+        return .init(sessions: sessions, coverage: coverage, bytes: try storageBytes(), summaries: orderedSummaries)
+    }
+    func eventsForAccounting(on _: UsageDay) throws -> [String: [ClaudeTelemetryEvent]] {
+        try load()
+        return sessions
     }
     func events(sessionID: String) throws -> [ClaudeTelemetryEvent] { try load(); return sessions[sessionID.lowercased()] ?? [] }
     func setRetention(_ days: Int, now: Date = Date()) throws {
         guard [7, 30, 90].contains(days) else { throw TelemetryFailure.storage }
-        retentionDays = days; try load(); try maintain(now: now)
-        if FileManager.default.fileExists(atPath: directory.path) { try saveMetadata() }
+        retentionDays = days; try load()
+        let dirty = try maintain(now: now)
+        if FileManager.default.fileExists(atPath: directory.path) { try saveMetadata(dirtySessions: dirty) }
     }
     func delete(sessionIDs: Set<String>? = nil) throws {
         try load()
-        for sid in sessions.keys.sorted() where sessionIDs == nil || sessionIDs!.contains(sid) { try remove(sid, reason: "user_deleted_events") }
-        if FileManager.default.fileExists(atPath: directory.path) { try saveMetadata() }
+        var dirty = Set<String>()
+        for sid in sessions.keys.sorted() where sessionIDs == nil || sessionIDs!.contains(sid) {
+            try remove(sid, reason: "user_deleted_events")
+            dirty.insert(sid)
+        }
+        if FileManager.default.fileExists(atPath: directory.path) { try saveMetadata(dirtySessions: dirty) }
     }
     // A bounded incoming packet can temporarily cross quota before oldest-first
     // cleanup. Rejecting at quota here would prevent that cleanup from ever running.
     private var pendingLimit: Int { max(quota, 16 * 1024 * 1024) + TelemetryHTTPParser.bodyLimit }
+    private func setByteCount(_ count: Int, for sid: String) {
+        if let old = byteCounts[sid] { eventBytesTotal -= old }
+        byteCounts[sid] = count
+        eventBytesTotal += count
+    }
+    private func updateSummaryCache(for sid: String) throws {
+        if let oldData = summaryDataBySession.removeValue(forKey: sid) {
+            summaryBytesTotal -= oldData.count
+        }
+        summariesBySession.removeValue(forKey: sid)
+        guard let events = sessions[sid], let summary = TelemetrySnapshot.makeSummary(id: sid, events: events) else {
+            return
+        }
+        let encoded = try TelemetryJSON.encode(summary)
+        summariesBySession[sid] = summary
+        summaryDataBySession[sid] = encoded
+        summaryBytesTotal += encoded.count
+    }
     private func persist(_ sid: String, _ events: [ClaudeTelemetryEvent]) throws {
         guard ClaudeTelemetrySanitizer.session(sid) == sid else { throw TelemetryFailure.storage }
         var data = Data()
-        for event in events { data.append(try TelemetryJSON.encode(event)); data.append(10) }
+        data.reserveCapacity(events.count * 256)
+        for event in events {
+            let line = try autoreleasepool { try TelemetryJSON.encode(event) }
+            data.append(line)
+            data.append(10)
+        }
         // Bound a single session too; no silent truncation when the quota is impossible.
         guard data.count <= pendingLimit else { throw TelemetryFailure.quota }
         let folder = directory.appendingPathComponent(sid)
         try TelemetryFiles.createDirectory(folder)
         try TelemetryFiles.atomic(data, to: folder.appendingPathComponent("events.jsonl"))
-        byteCounts[sid] = data.count
+        setByteCount(data.count, for: sid)
     }
-    private func maintain(now: Date) throws {
+    private func maintain(now: Date) throws -> Set<String> {
+        var dirty = Set<String>()
         let cutoff = now.addingTimeInterval(-Double(retentionDays) * 86400)
         for sid in sessions.keys.sorted() {
             let old = sessions[sid] ?? []
             let keep = old.filter { $0.date >= cutoff }
             if keep.count != old.count {
+                dirty.insert(sid)
                 coverage.removed += old.count - keep.count; coverage.reasons.insert("retention_removed_events")
                 if keep.isEmpty { try remove(sid, reason: "retention_removed_events", count: false) }
-                else { try persist(sid, keep); sessions[sid] = keep; fingerprints[sid] = Set(keep.map(\.fingerprint)) }
+                else {
+                    try persist(sid, keep)
+                    sessions[sid] = keep; fingerprints[sid] = Set(keep.map(\.fingerprint))
+                    try updateSummaryCache(for: sid)
+                }
             }
         }
         // Remove oldest individual deliveries, including old portions of resumed
@@ -235,35 +327,67 @@ actor ClaudeTelemetryStore {
             var removed: [String: Set<String>] = [:]
             for (sid, event) in ordered where excess > 0 {
                 removed[sid, default: []].insert(event.fingerprint)
-                excess -= try TelemetryJSON.encode(event).count + 1
+                excess -= try autoreleasepool { try TelemetryJSON.encode(event).count } + 1
             }
             for (sid, keys) in removed {
+                dirty.insert(sid)
                 let keep = sessions[sid, default: []].filter { !keys.contains($0.fingerprint) }
                 coverage.removed += keys.count; coverage.reasons.insert("quota_removed_events")
                 if keep.isEmpty { try remove(sid, reason: "quota_removed_events", count: false) }
-                else { try persist(sid, keep); sessions[sid] = keep; fingerprints[sid] = Set(keep.map(\.fingerprint)) }
+                else {
+                    try persist(sid, keep)
+                    sessions[sid] = keep; fingerprints[sid] = Set(keep.map(\.fingerprint))
+                    try updateSummaryCache(for: sid)
+                }
             }
         }
+        return dirty
     }
     private func storageBytes() throws -> Int {
-        let summaries = TelemetrySnapshot(sessions: sessions, coverage: coverage).summaries
-        return try byteCounts.values.reduce(0, +) + TelemetryJSON.encode(summaries).count
-            + summaries.reduce(0) { try $0 + TelemetryJSON.encode($1).count } + TelemetryJSON.encode(coverage).count
+        let count = summaryDataBySession.count
+        let indexAndSummaries = count == 0 ? 2 : (1 + count + 2 * summaryBytesTotal)
+        return try eventBytesTotal + indexAndSummaries + TelemetryJSON.encode(coverage).count
     }
 
     private func remove(_ sid: String, reason: String, count: Bool = true) throws {
         let folder = directory.appendingPathComponent(sid)
         if FileManager.default.fileExists(atPath: folder.path) { try TelemetryFiles.validate(folder, directory: true); try FileManager.default.removeItem(at: folder) }
         if count { coverage.removed += sessions[sid]?.count ?? 0 }
-        coverage.reasons.insert(reason); sessions.removeValue(forKey: sid); fingerprints.removeValue(forKey: sid); byteCounts.removeValue(forKey: sid)
+        coverage.reasons.insert(reason)
+        sessions.removeValue(forKey: sid)
+        fingerprints.removeValue(forKey: sid)
+        if let oldBytes = byteCounts.removeValue(forKey: sid) { eventBytesTotal -= oldBytes }
+        if let oldSummary = summaryDataBySession.removeValue(forKey: sid) { summaryBytesTotal -= oldSummary.count }
+        summariesBySession.removeValue(forKey: sid)
     }
-    private func saveMetadata() throws {
+    private func saveMetadata(dirtySessions: Set<String>? = nil) throws {
         try TelemetryFiles.createDirectory(directory)
-        let snapshot = TelemetrySnapshot(sessions: sessions, coverage: coverage)
-        for summary in snapshot.summaries {
-            try TelemetryFiles.atomic(TelemetryJSON.encode(summary), to: directory.appendingPathComponent(summary.id).appendingPathComponent("summary.json"))
+        if let dirtySessions {
+            for sid in dirtySessions.sorted() {
+                if let summaryData = summaryDataBySession[sid] {
+                    try TelemetryFiles.atomic(summaryData, to: directory.appendingPathComponent(sid).appendingPathComponent("summary.json"))
+                }
+            }
+        } else {
+            for sid in summaryDataBySession.keys.sorted() {
+                if let summaryData = summaryDataBySession[sid] {
+                    try TelemetryFiles.atomic(summaryData, to: directory.appendingPathComponent(sid).appendingPathComponent("summary.json"))
+                }
+            }
         }
-        try TelemetryFiles.atomic(TelemetryJSON.encode(snapshot.summaries), to: directory.appendingPathComponent("index.json"))
+        let indexURL = directory.appendingPathComponent("index.json")
+        if dirtySessions == nil || !(dirtySessions!.isEmpty) || !FileManager.default.fileExists(atPath: indexURL.path) {
+            let orderedIds = summariesBySession.values.sorted { $0.last > $1.last }.map(\.id)
+            var indexData = Data()
+            indexData.reserveCapacity(summaryBytesTotal + orderedIds.count + 2)
+            indexData.append(91)
+            for (idx, sid) in orderedIds.enumerated() {
+                if idx > 0 { indexData.append(44) }
+                if let data = summaryDataBySession[sid] { indexData.append(data) }
+            }
+            indexData.append(93)
+            try TelemetryFiles.atomic(indexData, to: indexURL)
+        }
         try TelemetryFiles.atomic(TelemetryJSON.encode(coverage), to: directory.appendingPathComponent("coverage.json"))
     }
 }

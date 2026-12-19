@@ -62,15 +62,15 @@ enum L10n {
         get { lock.lock(); defer { lock.unlock() }; return selection }
         set { lock.lock(); selection = newValue; lock.unlock() }
     }
+    private static let placeholderRegex = try! NSRegularExpression(pattern: #"\{([0-9]+)\}"#)
     static var language: InterfaceLanguage { preference.resolved() }
     static var locale: Locale { preference.locale }
     static func text(_ phrase: LocalizedPhrase, language: InterfaceLanguage? = nil) -> String {
         let template = key(phrase.key, language: language)
+        if phrase.arguments.isEmpty { return template }
         // Parse placeholders once: an argument containing "{1}" must stay literal.
-        let pattern = #"\{([0-9]+)\}"#
-        let expression = try! NSRegularExpression(pattern: pattern)
         var rendered = template
-        for match in expression.matches(in: template, range: NSRange(template.startIndex..., in: template)).reversed() {
+        for match in placeholderRegex.matches(in: template, range: NSRange(template.startIndex..., in: template)).reversed() {
             guard let range = Range(match.range, in: rendered),
                   let indexRange = Range(match.range(at: 1), in: template),
                   let index = Int(template[indexRange]), phrase.arguments.indices.contains(index) else { continue }
@@ -693,6 +693,15 @@ enum L10n {
         "Open": ("Открыть", "Open"),
         "Save": ("Сохранить", "Save"),
         "Cancel": ("Отменить", "Cancel"),
+        "Память процесса": ("Память процесса", "Process memory"),
+        "Последний цикл обновления": ("Последний цикл обновления", "Last refresh cycle"),
+        "Замедления и пики ресурсов": ("Замедления и пики ресурсов", "Slowdowns and resource spikes"),
+        "Сохранить отчёт производительности…": ("Сохранить отчёт производительности…", "Save performance report…"),
+        "Сбросить метрики": ("Сбросить метрики", "Reset metrics"),
+        "{0} МБ": ("{0} МБ", "{0} MB"),
+        "{0} мс · CPU {1} мс · CLI ×{2}": ("{0} мс · CPU {1} мс · CLI ×{2}", "{0} ms · CPU {1} ms · CLI ×{2}"),
+        "Отчёт производительности содержит только длительность фаз, время CPU, объём памяти и обезличенные символы стека при задержках UI — без путей, ID сессий и текстов.": ("Отчёт производительности содержит только длительность фаз, время CPU, объём памяти и обезличенные символы стека при задержках UI — без путей, ID сессий и текстов.", "The performance report contains only phase durations, CPU time, memory footprint and sanitized UI hitch stack symbols — no paths, session IDs or chat text."),
+        "Не удалось сохранить отчёт производительности.": ("Не удалось сохранить отчёт производительности.", "Could not save the performance report."),
     ]
 }
 

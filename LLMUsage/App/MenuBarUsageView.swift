@@ -1,6 +1,21 @@
 import AppKit
 import SwiftUI
 
+struct MenuBarPopoverRootView: View {
+    var isActive: Bool
+    let store: UsageStore
+    var openRoute: (UsageRoute) -> Void
+    var close: () -> Void
+
+    var body: some View {
+        if isActive {
+            MenuBarUsageView(store: store, openRoute: openRoute, close: close)
+        } else {
+            Color.clear.frame(width: 328, height: 260)
+        }
+    }
+}
+
 struct MenuBarUsageView: View {
     @ObservedObject var store: UsageStore
     var openRoute: (UsageRoute) -> Void

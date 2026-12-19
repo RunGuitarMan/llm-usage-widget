@@ -1,4 +1,113 @@
+import CryptoKit
+import Darwin
 import Foundation
+
+private final class ClaudeAccountingMemo: @unchecked Sendable {
+    static let shared = ClaudeAccountingMemo()
+
+    struct FileStat: Equatable, Hashable, Sendable {
+        var path: String
+        var dev: Int32
+        var ino: UInt64
+        var size: Int64
+        var mtimeSec: Int
+        var mtimeNsec: Int
+        var ctimeSec: Int
+        var ctimeNsec: Int
+
+        static func of(_ url: URL) -> FileStat? {
+            var st = Darwin.stat()
+            guard Darwin.lstat(url.path, &st) == 0 else { return nil }
+            return FileStat(
+                path: url.path,
+                dev: st.st_dev,
+                ino: st.st_ino,
+                size: st.st_size,
+                mtimeSec: st.st_mtimespec.tv_sec,
+                mtimeNsec: st.st_mtimespec.tv_nsec,
+                ctimeSec: st.st_ctimespec.tv_sec,
+                ctimeNsec: st.st_ctimespec.tv_nsec
+            )
+        }
+    }
+
+    struct SessionKey: Equatable, Hashable, Sendable {
+        var dayKey: String
+        var sessionRawID: String
+        var files: [FileStat]
+        var executable: FileStat
+        var tariffKey: String
+        var telemetryFailed: Bool
+        var telemetryDigest: String
+    }
+
+    private struct SessionEntry {
+        var baseline: UsageSession
+        var reconciled: UsageSession
+    }
+
+    struct PreparedTariff: Sendable {
+        var claudeTariff: Data?
+        var rates: [String: [String: Double]]
+    }
+
+    private let lock = NSLock()
+    private var entries: [SessionKey: SessionEntry] = [:]
+    private var order: [SessionKey] = []
+    private let maxEntries = 256
+    private var cachedTariffKey: String?
+    private var cachedTariff: PreparedTariff?
+
+    static func telemetryDigest(_ events: [ClaudeTelemetryEvent]) -> String {
+        guard !events.isEmpty else { return "" }
+        var hasher = SHA256()
+        var count = UInt64(events.count).littleEndian
+        withUnsafeBytes(of: &count) { hasher.update(bufferPointer: $0) }
+        for event in events {
+            hasher.update(data: Data(event.fingerprint.utf8))
+        }
+        return HexDigest.encode(hasher.finalize())
+    }
+
+    func lookup(_ key: SessionKey, baseline: UsageSession) -> UsageSession? {
+        lock.lock(); defer { lock.unlock() }
+        guard let entry = entries[key], entry.baseline == baseline else { return nil }
+        return entry.reconciled
+    }
+
+    func store(_ key: SessionKey, baseline: UsageSession, reconciled: UsageSession) {
+        guard reconciled.costReasons?.contains(.calculationFailed) != true else { return }
+        lock.lock(); defer { lock.unlock() }
+        if entries[key] == nil {
+            if order.count >= maxEntries {
+                let evicted = order.removeFirst()
+                entries.removeValue(forKey: evicted)
+            }
+            order.append(key)
+        }
+        entries[key] = SessionEntry(baseline: baseline, reconciled: reconciled)
+    }
+
+    func tariff(key: String, configuration: Data) -> PreparedTariff {
+        lock.lock()
+        if cachedTariffKey == key, let cachedTariff {
+            lock.unlock()
+            return cachedTariff
+        }
+        lock.unlock()
+
+        let configs = try? TranscriptPricingArchive.configurations(configuration: configuration)
+        let claudeTariff = configs.flatMap { try? JSONSerialization.data(withJSONObject: $0["claude"] ?? [String: Any](), options: [.sortedKeys]) }
+        let rates = claudeTariff.map(ClaudeTelemetryReconciler.rates) ?? [:]
+        let prepared = PreparedTariff(claudeTariff: claudeTariff, rates: rates)
+
+        lock.lock()
+        cachedTariffKey = key
+        cachedTariff = prepared
+        lock.unlock()
+        return prepared
+    }
+}
 
 /// Reconcile the CLI baseline with validated snapshots and local API telemetry.
 /// Only numeric requests enter the isolated pricing invocation.
@@ -8,7 +117,19 @@ struct ClaudeAccountingService: Sendable {
     var telemetryEvents: [String: [ClaudeTelemetryEvent]] = [:]
     var telemetryFailed = false
 
-    func reconcile(_ original: UsageSnapshot, executable: URL, configuration: Data) async throws -> UsageSnapshot {
+    func reconcile(_ original: UsageSnapshot, executable: URL, configuration: Data, pricingKey: String? = nil) async throws -> UsageSnapshot {
+        let startedAt = DispatchTime.now().uptimeNanoseconds
+        let signpost = PerformanceWatchdog.shared.signposter.beginInterval("ClaudeAccounting")
+        var cacheHits = 0
+        var cacheMisses = 0
+        defer {
+            PerformanceWatchdog.shared.signposter.endInterval("ClaudeAccounting", signpost)
+            PerformanceWatchdog.shared.recordAccounting(
+                durationMS: PerformanceWatchdog.monotonicMS(since: startedAt),
+                cacheHits: cacheHits,
+                cacheMisses: cacheMisses
+            )
+        }
         var result = original
         let reader = TranscriptService(environment: environment)
         let roots = reader.roots(for: "claude")
@@ -18,9 +139,10 @@ struct ClaudeAccountingService: Sendable {
             }) ? sid : nil
         })
         let originalIDs = Set(original.sessions.filter { $0.sourceID == "claude" }.map(\.rawID))
+        let wanted = originalIDs.union(datedTelemetry)
+        guard !wanted.isEmpty else { return result }
         let files = try await Self.background { () -> [String: [URL]] in
             var files: [String: [URL]] = [:]
-            let wanted = originalIDs.union(datedTelemetry)
             for root in roots {
                 let projects = root.appendingPathComponent("projects")
                 let directories = (try? FileManager.default.contentsOfDirectory(at: projects, includingPropertiesForKeys: nil)) ?? []
@@ -42,10 +164,17 @@ struct ClaudeAccountingService: Sendable {
             result.sessions.append(.init(id: UsageSource.sessionID(agent: "claude", rawID: sid), models: [], usage: .zero,
                 lastActivity: telemetryEvents[sid]?.compactMap(\.timestamp).max(), agent: "claude", originalID: sid))
         }
-        // The report's own tariffs, also used to solve cache-write TTLs from Claude's costs.
-        let tariffs = try? TranscriptPricingArchive.configurations(configuration: configuration)
-        let rates = (try? JSONSerialization.data(withJSONObject: tariffs?["claude"] ?? [String: Any](), options: [.sortedKeys]))
-            .map(ClaudeTelemetryReconciler.rates) ?? [:]
+        let tariffKey = pricingKey ?? HexDigest.sha256(configuration)
+        let executableStat = ClaudeAccountingMemo.FileStat.of(executable)
+        var preparedTariff: ClaudeAccountingMemo.PreparedTariff?
+        func currentTariff() -> ClaudeAccountingMemo.PreparedTariff {
+            if let preparedTariff { return preparedTariff }
+            let loaded = ClaudeAccountingMemo.shared.tariff(key: tariffKey, configuration: configuration)
+            preparedTariff = loaded
+            return loaded
+        }
+
+        var pendingCacheKeys: [Int: (key: ClaudeAccountingMemo.SessionKey, baseline: UsageSession)] = [:]
         var requests: [TranscriptRequest] = []
         var owners: [String: Int] = [:]
         var replacements = Set<Int>()
@@ -62,15 +191,40 @@ struct ClaudeAccountingService: Sendable {
             if telemetryFailed { mark(index, .telemetryUnavailable) }
             guard let paths = files[session.rawID] else { continue }
             guard paths.count == 1 else { mark(index, .ambiguousSource); continue }
-            let parsed: SessionTranscript?
+            let mainFile = paths[0]
+            let subagents = Self.subagentFiles(of: mainFile)
             let events = telemetryEvents[session.rawID.lowercased()] ?? []
-            do {
-                if events.isEmpty {
-                    let main = paths[0]
-                    parsed = try await Self.background { try Self.read(main, subagents: Self.subagentFiles(of: main), sessionID: session.rawID) }
+            if let executableStat {
+                let allFiles = [mainFile] + subagents
+                let fileStats = allFiles.compactMap(ClaudeAccountingMemo.FileStat.of)
+                if fileStats.count == allFiles.count {
+                    let cacheKey = ClaudeAccountingMemo.SessionKey(
+                        dayKey: original.day.cacheKey,
+                        sessionRawID: session.rawID,
+                        files: fileStats,
+                        executable: executableStat,
+                        tariffKey: tariffKey,
+                        telemetryFailed: telemetryFailed,
+                        telemetryDigest: ClaudeAccountingMemo.telemetryDigest(events)
+                    )
+                    if let cached = ClaudeAccountingMemo.shared.lookup(cacheKey, baseline: session) {
+                        cacheHits += 1
+                        result.sessions[index] = cached
+                        continue
+                    }
+                    cacheMisses += 1
+                    pendingCacheKeys[index] = (cacheKey, session)
                 } else {
-                    // Include subagent files, just as the CLI and chat reader do.
-                    parsed = try await reader.load(session: session)
+                    cacheMisses += 1
+                }
+            } else {
+                cacheMisses += 1
+            }
+            let parsed: SessionTranscript?
+            let includeWhenComplete = !events.isEmpty
+            do {
+                parsed = try await Self.background {
+                    try Self.read(mainFile, subagents: subagents, sessionID: session.rawID, includeWhenComplete: includeWhenComplete)
                 }
             } catch is CancellationError { throw CancellationError() }
             catch {
@@ -80,7 +234,13 @@ struct ClaudeAccountingService: Sendable {
                 }
                 continue
             }
-            guard var transcript = parsed else { continue }
+            guard var transcript = parsed else {
+                if let pending = pendingCacheKeys.removeValue(forKey: index) {
+                    if incomplete.contains(index) { result.sessions[index].usage.costIsIncomplete = true }
+                    ClaudeAccountingMemo.shared.store(pending.key, baseline: pending.baseline, reconciled: result.sessions[index])
+                }
+                continue
+            }
             let sourceUncertain = transcript.usageIsUncertain(on: original.day)
             if sourceUncertain { mark(index, .sourceIncomplete) }
             let main = transcript.requests.filter { !$0.isSupplemental && !$0.isReplay && $0.belongs(to: original.day)
@@ -91,6 +251,7 @@ struct ClaudeAccountingService: Sendable {
                 guard let other = reported[name] else { return false }
                 return TokenCategory.allCases.allSatisfy { value.value(for: $0) == other.value(for: $0) }
             }) else { mark(index, .sourceMismatch); continue }
+            let rates = currentTariff().rates
             ClaudeSessionAccounting.resolveCacheTTL(&transcript, rates: rates)
             if !events.isEmpty {
                 transcript = ClaudeTelemetryAccounting.recover(transcript, sessionID: session.rawID, events: events, day: original.day, rates: rates)
@@ -118,13 +279,21 @@ struct ClaudeAccountingService: Sendable {
         }
         guard !requests.isEmpty else {
             for index in incomplete { result.sessions[index].usage.costIsIncomplete = true }
+            for (index, pending) in pendingCacheKeys {
+                ClaudeAccountingMemo.shared.store(pending.key, baseline: pending.baseline, reconciled: result.sessions[index])
+            }
             return result
         }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("llmusage-accounting-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         do {
-            let configs = try TranscriptPricingArchive.configurations(configuration: configuration)
-            let tariff = try JSONSerialization.data(withJSONObject: configs["claude"] ?? [:], options: [.sortedKeys])
+            let tariff: Data
+            if let cachedTariff = currentTariff().claudeTariff {
+                tariff = cachedTariff
+            } else {
+                let configs = try TranscriptPricingArchive.configurations(configuration: configuration)
+                tariff = try JSONSerialization.data(withJSONObject: configs["claude"] ?? [:], options: [.sortedKeys])
+            }
             try TranscriptCostService.prepare(requests, source: "claude", root: root, configuration: tariff)
             var env = environment
             env["CLAUDE_CONFIG_DIR"] = root.path
@@ -164,6 +333,9 @@ struct ClaudeAccountingService: Sendable {
         } catch is CancellationError { throw CancellationError() }
         catch { for index in Set(owners.values) { mark(index, .calculationFailed) } }
         for index in incomplete { result.sessions[index].usage.costIsIncomplete = true }
+        for (index, pending) in pendingCacheKeys {
+            ClaudeAccountingMemo.shared.store(pending.key, baseline: pending.baseline, reconciled: result.sessions[index])
+        }
         return result
     }
 
@@ -181,37 +353,105 @@ struct ClaudeAccountingService: Sendable {
         return files.sorted { $0.path < $1.path }
     }
 
+    private static let retainedRootKeys: Set<String> = [
+        "type", "timestamp", "created_at", "sessionId", "requestId", "clientRequestId", "client_request_id",
+        "uuid", "parentUuid", "isSidechain", "isApiErrorMessage", "modelUsage", "role", "model", "usage"
+    ]
+    private static let retainedMessageKeys: Set<String> = ["id", "role", "model", "usage", "stop_reason"]
+    private static let retainedBlockKeys: Set<String> = ["type", "id", "tool_use_id"]
+
+    private static func estimatedJSONBytes(_ value: Any, depth: Int = 0) -> Int {
+        guard depth <= 16 else { return 64 }
+        switch value {
+        case let str as String:
+            return str.utf8.count + 2
+        case let dict as [String: Any]:
+            var sum = 2
+            for (k, v) in dict { sum += k.utf8.count + 4 + estimatedJSONBytes(v, depth: depth + 1) }
+            return sum
+        case let arr as [Any]:
+            var sum = 2
+            for item in arr { sum += estimatedJSONBytes(item, depth: depth + 1) + 1 }
+            return sum
+        case is NSNull:
+            return 4
+        default:
+            return 16
+        }
+    }
+
     /// Read bounded chunks and retain accounting fields only. Large message/tool
     /// bodies must not impose the old 32 MiB whole-file limit on daily accounting.
-    static func read(_ file: URL, subagents: [URL] = [], sessionID: String) throws -> SessionTranscript? {
+    static func read(_ file: URL, subagents: [URL] = [], sessionID: String, includeWhenComplete: Bool = false) throws -> SessionTranscript? {
         let maximumBytes = TranscriptService.maximumBytes
         var readBytes = 0, retainedBytes = 0
         var events: [TranscriptEvent] = []
-        var hasSnapshot = false, hasPlaceholder = false
+        var hasSnapshot = false, hasPlaceholder = false, hasInvalidLine = false
         var origin = file.path
         func consume(_ line: Data) throws {
             try Task.checkCancellation()
             guard !line.allSatisfy({ $0 == 32 || $0 == 9 || $0 == 13 }) else { return }
-            guard let root = try JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
-            if root["modelUsage"] != nil {
-                guard root["sessionId"] as? String == sessionID else { throw UsageError.malformedJSON("Session accounting identity mismatch") }
-                hasSnapshot = true
-            }
-            let keys = Set(["type", "timestamp", "created_at", "sessionId", "requestId", "clientRequestId", "client_request_id", "uuid", "parentUuid", "isSidechain", "isApiErrorMessage", "modelUsage", "role", "model", "usage"])
-            var row = root.filter { keys.contains($0.key) }
-            if let attachment = root["attachment"] as? [String: Any] { row["attachment"] = attachment.filter { $0.key == "type" } }
-            if let message = root["message"] as? [String: Any] {
-                var safe = message.filter { ["id", "role", "model", "usage", "stop_reason"].contains($0.key) }
-                if let usage = message["usage"] as? [String: Any], TranscriptUsageParser.isPlaceholder(usage, message: message) { hasPlaceholder = true }
-                if let blocks = message["content"] as? [[String: Any]] {
-                    safe["content"] = blocks.map { $0.filter { ["type", "id", "tool_use_id"].contains($0.key) } }
+            let outcome: Result<[String: Any]?, Error> = autoreleasepool {
+                do {
+                    guard let root = try JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+                        return .success(nil)
+                    }
+                    if root["modelUsage"] != nil {
+                        guard root["sessionId"] as? String == sessionID else {
+                            return .failure(UsageError.malformedJSON("Session accounting identity mismatch"))
+                        }
+                        hasSnapshot = true
+                    }
+                    var row: [String: Any] = [:]
+                    row.reserveCapacity(min(root.count, Self.retainedRootKeys.count + 2))
+                    for (key, value) in root where Self.retainedRootKeys.contains(key) {
+                        row[key] = value
+                    }
+                    if let attachment = root["attachment"] as? [String: Any], let attachType = attachment["type"] {
+                        row["attachment"] = ["type": attachType]
+                    }
+                    if let message = root["message"] as? [String: Any] {
+                        var safe: [String: Any] = [:]
+                        safe.reserveCapacity(6)
+                        for (key, value) in message where Self.retainedMessageKeys.contains(key) {
+                            safe[key] = value
+                        }
+                        if let usage = message["usage"] as? [String: Any],
+                           TranscriptUsageParser.isPlaceholder(usage, message: message) {
+                            hasPlaceholder = true
+                        }
+                        if let blocks = message["content"] as? [[String: Any]] {
+                            safe["content"] = blocks.map { block in
+                                var filtered: [String: Any] = [:]
+                                for (k, v) in block where Self.retainedBlockKeys.contains(k) { filtered[k] = v }
+                                return filtered
+                            }
+                        }
+                        row["message"] = safe
+                    }
+                    return .success(row)
+                } catch {
+                    return .failure(error)
                 }
-                row["message"] = safe
             }
-            let bytes = try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])
-            retainedBytes += bytes.count
+            let row: [String: Any]
+            switch outcome {
+            case .success(let parsed):
+                guard let parsed else {
+                    if includeWhenComplete { hasInvalidLine = true }
+                    return
+                }
+                row = parsed
+            case .failure(let error):
+                if includeWhenComplete, !(error is UsageError) {
+                    hasInvalidLine = true
+                    return
+                }
+                throw error
+            }
+            retainedBytes += Self.estimatedJSONBytes(row)
             guard retainedBytes <= 32 * 1024 * 1024, events.count < 200_000 else { throw UsageError.outputTooLarge }
-            let record = TranscriptRecord(text: String(decoding: bytes, as: UTF8.self), sequence: events.count, origin: origin)
+            let record = TranscriptRecord(object: row, prettyPrinted: false, sequence: events.count, origin: origin)
             var event = TranscriptEvent(id: "accounting-\(events.count)", kind: .context, title: "")
             event.attach(record)
             events.append(event)
@@ -238,8 +478,16 @@ struct ClaudeAccountingService: Sendable {
             }
             if !pending.isEmpty { try consume(pending) }
         }
-        // Without a total or a placeholder the CLI baseline is already complete.
-        guard hasSnapshot || hasPlaceholder else { return nil }
-        return try TranscriptUsageParser.annotate(.init(events: events), source: "claude")
+        if includeWhenComplete {
+            guard !events.isEmpty || hasInvalidLine else {
+                throw TranscriptError.unavailable("Empty transcript")
+            }
+        } else {
+            // Without a total or a placeholder the CLI baseline is already complete.
+            guard hasSnapshot || hasPlaceholder else { return nil }
+        }
+        var annotated = try TranscriptUsageParser.annotate(.init(events: events, usageUncertain: hasInvalidLine), source: "claude")
+        annotated.claudeSessionID = ClaudeTelemetrySanitizer.session(sessionID)
+        return annotated
     }
 }

@@ -18,6 +18,7 @@ actor ClaudePricingCache: ClaudePricingProviding {
     static let endpoint = URL(string: "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json")!
     static let maximumBytes = 16 * 1_024 * 1_024
     static let filename = "claude-pricing-v1.json"
+    static let sharedTranscript = ClaudePricingCache(includeTranscriptModels: true, revalidationInterval: 3_600)
     typealias Fetch = @Sendable (String?) async throws -> PricingResponse
 
     private struct Saved: Codable {
@@ -30,6 +31,7 @@ actor ClaudePricingCache: ClaudePricingProviding {
     private let directory: URL
     private let fetch: Fetch
     private let includeTranscriptModels: Bool
+    private let revalidationInterval: TimeInterval
     private var cacheFilename: String { includeTranscriptModels ? "chat-pricing-v1.json" : Self.filename }
     private var saved: Saved?
     private var loaded = false
@@ -38,10 +40,12 @@ actor ClaudePricingCache: ClaudePricingProviding {
     init(directory: URL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/LLMUsage/Pricing", isDirectory: true),
          includeTranscriptModels: Bool = false,
+         revalidationInterval: TimeInterval = 0,
          fetch: @escaping Fetch = { try await ClaudePricingCache.download(etag: $0) }) {
         self.directory = directory
         self.fetch = fetch
         self.includeTranscriptModels = includeTranscriptModels
+        self.revalidationInterval = revalidationInterval
     }
 
     func refresh() async throws -> ClaudePricingOverrides {
@@ -78,6 +82,10 @@ actor ClaudePricingCache: ClaudePricingProviding {
                     value.etag = nil; saved = value
                 }
             }
+        }
+        if revalidationInterval > 0, let saved, !saved.prices.isEmpty {
+            let elapsed = Date().timeIntervalSince(saved.refreshedAt)
+            if elapsed >= 0, elapsed < revalidationInterval { return saved.prices }
         }
         let response: PricingResponse
         do { response = try await fetch(saved?.etag) }

@@ -9,7 +9,7 @@ python3 Scripts/package-bundle.py widget "$WIDGET"
 bash Scripts/build-icons.sh
 python3 Scripts/package_icon.py "$WIDGET" build/LLMUsage.icns
 # Widget.main registers the widget; NSExtensionMain keeps the extension serving XPC.
-"$LLM_SWIFTC" -parse-as-library -application-extension -module-name LLMUsageWidget \
+"$LLM_SWIFTC" -O -parse-as-library -application-extension -module-name LLMUsageWidget \
   -target "$(uname -m)-apple-macosx26.0" -sdk "$SDK_PATH" \
   -module-cache-path "$PWD/build/ModuleCache" \
   -Xlinker -e -Xlinker _NSExtensionMain \

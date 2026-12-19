@@ -650,9 +650,17 @@ final class UsageStore: ObservableObject {
         let revision = generation
         let context = dataContext
         var todaySucceeded = false
+        var refreshedSessionCount = 0
         let identity = UUID()
         refreshIdentity = identity
+        let watchdogCycle = PerformanceWatchdog.shared.beginRefresh(
+            refreshMode: refreshMode.rawValue,
+            updateMode: (context.updateMode ?? .claudeOnly).rawValue,
+            reason: String(describing: reason),
+            persist: !isDemo && !isManualReview
+        )
         defer {
+            PerformanceWatchdog.shared.endRefresh(watchdogCycle, succeeded: todaySucceeded, sessionCount: refreshedSessionCount)
             if refreshIdentity == identity {
                 isRefreshing = false
                 if revision != generation { Task { await self.refresh(reason: .configuration) } }
@@ -682,7 +690,17 @@ final class UsageStore: ObservableObject {
             }
             schedule.succeeded(cost: data.totals.cost, reason: reason, at: now())
             refreshMode = schedule.mode
-            data = data.applyingExclusions(modelExclusionPolicy)
+            let currentPolicy = modelExclusionPolicy
+            if data.sessions.count > 16 {
+                let rawSnapshot = data
+                data = await Task.detached(priority: .userInitiated) {
+                    rawSnapshot.applyingExclusions(currentPolicy)
+                }.value
+                try Task.checkCancellation()
+                guard revision == generation else { return }
+            } else {
+                data = data.applyingExclusions(currentPolicy)
+            }
             data.dataContext = context
             acceptCostState(data)
             todaySnapshot = data
@@ -691,6 +709,7 @@ final class UsageStore: ObservableObject {
             if selectedDay == today { snapshot = data }
             recordHistory(data)
             // Publish the fresh snapshot before any historical scan starts.
+            refreshedSessionCount = data.sessions.count
             state = .loaded
             todaySucceeded = true
             todayFailure = nil
@@ -783,7 +802,16 @@ final class UsageStore: ObservableObject {
             data = fetched
         }
         guard revision == generation, var data else { return nil }
-        data = data.applyingExclusions(modelExclusionPolicy)
+        let currentPolicy = modelExclusionPolicy
+        if data.sessions.count > 16 {
+            let rawSnapshot = data
+            data = await Task.detached(priority: .utility) {
+                rawSnapshot.applyingExclusions(currentPolicy)
+            }.value
+            guard revision == generation else { return nil }
+        } else {
+            data = data.applyingExclusions(currentPolicy)
+        }
         data.dataContext = context
         acceptCostState(data)
         cacheSnapshot(data)

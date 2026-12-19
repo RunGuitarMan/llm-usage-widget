@@ -198,7 +198,7 @@ enum TranscriptUsageParser {
 
     static func parentID(_ transcript: SessionTranscript) -> String? {
         for record in records(transcript).prefix(8) {
-            let root = object(record.text)
+            let root = record.parsedObject
             guard root["type"] as? String == "session_meta" else { continue }
             let payload = TranscriptJSON.object(root["payload"])
             let spawn = TranscriptJSON.object(TranscriptJSON.object(TranscriptJSON.object(payload["source"])["subagent"])["thread_spawn"])
@@ -273,7 +273,7 @@ enum TranscriptUsageParser {
         for record in sourceRecords {
             try Task.checkCancellation()
             sequence = record.sequence
-            let root = object(record.text)
+            let root = record.parsedObject
             let claudeKey = source == "claude" ? claudeIdentity.observe(root, record: record) : nil
             userAttribution.observe(record, root: root, source: source)
             let date = TranscriptJSON.date(root["timestamp"] ?? root["created_at"])
@@ -404,8 +404,8 @@ enum TranscriptUsageParser {
             guard transcript.requests.count <= maximumRequests else { throw UsageError.outputTooLarge }
         }
         if source == "codex", parentID(original) != nil {
-            let metadata = sourceRecords.first { object($0.text)["type"] as? String == "session_meta" }
-            if let parent, let forkTime = metadata.flatMap({ TranscriptJSON.date(object($0.text)["timestamp"]) }) {
+            let metadata = sourceRecords.first { $0.parsedObject["type"] as? String == "session_meta" }
+            if let parent, let forkTime = metadata.flatMap({ TranscriptJSON.date($0.parsedObject["timestamp"]) }) {
                 let parentUsage = try annotate(parent, source: source)
                 let childEvidence = replayEvidence(transcript, records: sourceRecords)
                 let parentEvidence = replayEvidence(parentUsage, records: records(parent))

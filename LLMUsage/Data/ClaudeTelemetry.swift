@@ -14,11 +14,7 @@ enum TelemetryJSON {
             var container = encoder.singleValueContainer()
             // Quantize explicitly: Foundation's fractional formatter/parser pair can
             // otherwise truncate a millisecond on each round trip and change dedup.
-            let micros = Int64((date.timeIntervalSince1970 * 1_000_000).rounded())
-            let fraction = (micros % 1_000_000 + 1_000_000) % 1_000_000
-            let seconds = (micros - fraction) / 1_000_000
-            let whole = Date(timeIntervalSince1970: Double(seconds)).ISO8601Format()
-            try container.encode(String(whole.dropLast()) + String(format: ".%06lldZ", fraction))
+            try container.encode(FastISO8601.formatMicrosUTC(date))
         }
         return try encoder.encode(value)
     }
@@ -32,9 +28,9 @@ enum TelemetryJSON {
         return try decoder.decode(type, from: data)
     }
     static func date(_ text: String) -> Date? {
-        (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(text)) ?? TranscriptJSON.date(text)
+        FastISO8601.parse(text) ?? (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(text))
     }
-    static func hash(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+    static func hash(_ data: Data) -> String { HexDigest.sha256(data) }
 }
 
 struct ClaudeTelemetryEvent: Codable, Equatable, Sendable, Identifiable {
@@ -74,8 +70,61 @@ struct ClaudeTelemetryEvent: Codable, Equatable, Sendable, Identifiable {
         return abs(NSDecimalNumber(decimal: value * 1_000_000 - Decimal(costMicros)).doubleValue) > 1
     }
     var fingerprint: String {
-        var copy = self; copy.receivedAt = Date(timeIntervalSince1970: 0)
-        return TelemetryJSON.hash((try? TelemetryJSON.encode(copy)) ?? Data())
+        var hasher = SHA256()
+        func putByte(_ b: UInt8) { var v = b; withUnsafeBytes(of: &v) { hasher.update(bufferPointer: $0) } }
+        func putInt64(_ n: Int64) { var le = n.littleEndian; withUnsafeBytes(of: &le) { hasher.update(bufferPointer: $0) } }
+        func putOptInt64(_ n: Int64?) {
+            if let n { putByte(1); putInt64(n) } else { putByte(0) }
+        }
+        func putOptDouble(_ d: Double?) {
+            if let d {
+                putByte(1)
+                let canonical: UInt64 = d == 0 ? 0 : d.bitPattern
+                var le = canonical.littleEndian
+                withUnsafeBytes(of: &le) { hasher.update(bufferPointer: $0) }
+            } else { putByte(0) }
+        }
+        func putString(_ s: String) {
+            var len = UInt64(s.utf8.count).littleEndian
+            withUnsafeBytes(of: &len) { hasher.update(bufferPointer: $0) }
+            let utf8 = s.utf8
+            let fast = utf8.withContiguousStorageIfAvailable { buf -> Bool in
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(buf))
+                return true
+            }
+            if fast != true { hasher.update(data: Data(s.utf8)) }
+        }
+        func putOptString(_ s: String?) {
+            if let s { putByte(1); putString(s) } else { putByte(0) }
+        }
+        putInt64(Int64(schemaVersion))
+        putString(sessionID)
+        putString(kind.rawValue)
+        putOptString(requestID)
+        putOptString(clientRequestID)
+        if let timestamp {
+            putByte(1)
+            putInt64(Int64((timestamp.timeIntervalSince1970 * 1_000_000).rounded()))
+        } else {
+            putByte(0)
+        }
+        putOptString(timestampNanos)
+        putOptInt64(sequence)
+        putOptDouble(durationMS)
+        putOptString(model)
+        putOptInt64(input)
+        putOptInt64(output)
+        putOptInt64(cacheRead)
+        putOptInt64(cacheWrite)
+        putOptString(costUSD)
+        putOptInt64(costMicros)
+        putOptString(claudeVersion)
+        putOptString(speed?.rawValue)
+        putOptString(source?.rawValue)
+        putOptInt64(statusCode)
+        putOptInt64(attempt)
+        putOptString(errorCategory?.rawValue)
+        return HexDigest.encode(hasher.finalize())
     }
     /// An ID identifies a call, not a delivery. Errors/attempts are never paid calls.
     var callKey: String? { (requestID ?? clientRequestID).map { kind.rawValue + ":" + $0 + (kind == .apiError ? ":\(attempt.map(String.init) ?? "unknown")" : "") } }
@@ -91,6 +140,7 @@ struct ClaudeTelemetryBatch: Sendable {
 /// Raw OTLP exists only on this stack. No payload, exception, body or resource
 /// object crosses this boundary. Persisted/exported types have no free-text slot.
 enum ClaudeTelemetrySanitizer {
+    private static let versionRegex = try! NSRegularExpression(pattern: #"^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}$"#)
     static let maxEvents = 10_000
     static func identifier(_ value: Any?) -> String? {
         guard let value = value as? String, (1...128).contains(value.utf8.count),
@@ -182,7 +232,10 @@ enum ClaudeTelemetrySanitizer {
                             event.timestamp = TelemetryJSON.date(text)
                         }
                         let version = a["app.version"] ?? a["service.version"] ?? resourceAttrs["service.version"]
-                        if let version = version as? String, version.range(of: #"^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}$"#, options: .regularExpression) != nil { event.claudeVersion = version }
+                        if let version = version as? String,
+                           versionRegex.firstMatch(in: version, range: NSRange(version.startIndex..., in: version)) != nil {
+                            event.claudeVersion = version
+                        }
                         event.source = (a["query_source"] as? String).map { .init(rawValue: $0) ?? .other }
                         event.speed = (a["speed"] as? String).flatMap { .init(rawValue: $0) }
                         if kind == .apiError {

@@ -1251,5 +1251,67 @@ private actor AuditService: CCUsageServing {
             try requireRegression(transcript.requests.count == 1 && transcript.requests[0].usage.total == 190,
                                   "A single message was billed once for each streamed record")
         }
+        await check("Performance: FastISO8601, CoW session search equality and privacy-safe PerformanceWatchdog") {
+            for sample in [
+                "2026-10-07T23:59:59.999999Z",
+                "2024-02-29T00:00:00Z",
+                "2026-12-19T21:18:50+03:00",
+                "2026-03-08T01:30:00.125-05:00",
+                "1969-12-31T23:59:59.500000Z"
+            ] {
+                let parsed = FastISO8601.parse(sample)
+                let expected = try Date.ISO8601FormatStyle(includingFractionalSeconds: sample.contains(".")).parse(sample)
+                try requireRegression(parsed != nil && abs(parsed!.timeIntervalSince1970 - expected.timeIntervalSince1970) < 1e-6,
+                                      "FastISO8601 diverged on \(sample)")
+            }
+            let edge = FastISO8601.parse("2026-10-07T23:59:59.999999Z")!
+            try requireRegression(FastISO8601.formatMicrosUTC(edge) == "2026-10-07T23:59:59.999999Z",
+                                  "Microsecond UTC formatter changed day boundary")
+
+            let sharedSessions = SampleData.multiSourceSnapshot().sessions
+            let reqA = SessionSearchRequest(sessions: sharedSessions, query: "claude")
+            let reqB = SessionSearchRequest(sessions: sharedSessions, query: "claude")
+            var distinctCopy = Array(sharedSessions)
+            let reqC = SessionSearchRequest(sessions: distinctCopy, query: "claude")
+            distinctCopy[0].usage.cost += 1
+            let reqD = SessionSearchRequest(sessions: distinctCopy, query: "claude")
+            try requireRegression(reqA == reqB && reqA == reqC && reqA != reqD,
+                                  "SessionSearchRequest CoW fast-path broke value equality")
+
+            let directory = PricingScenarios.directory()
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let watchdogFile = directory.appendingPathComponent("watchdog.json")
+            let watchdog = PerformanceWatchdog(
+                persistenceURL: watchdogFile,
+                thresholds: .init(slowRefreshMS: 5, highCPUMS: 100_000, highMemoryMB: 100_000, mainThreadHitchMS: 50),
+                maxRecentSamples: 4,
+                maxAnomalies: 2
+            )
+            let canary = "/Users/private-secret-user/confidential-project/LLM Usage"
+            for i in 0..<6 {
+                let cycle = watchdog.beginRefresh(refreshMode: "fast", updateMode: "allAgents", reason: "automatic", persist: false)
+                watchdog.recordSubprocess(durationMS: 3)
+                watchdog.recordAccounting(durationMS: 2, cacheHits: i, cacheMisses: 1)
+                if i >= 4 {
+                    try await Task.sleep(for: .milliseconds(10))
+                    watchdog.recordMainThreadLatency(
+                        ms: 120,
+                        rawCallStack: ["0   \(canary)   0x0000000100001234 $s8LLMUsage10UsageStoreC7refreshyyYaF + 48"]
+                    )
+                }
+                watchdog.endRefresh(cycle, succeeded: true, sessionCount: 12)
+            }
+            let summary = watchdog.summary()
+            try requireRegression(summary.sampleCount == 4 && summary.anomalyCount == 2 && summary.currentFootprintMB > 0,
+                                  "Watchdog ring buffers exceeded configured bounds")
+            let exported = String(decoding: try watchdog.exportJSON(appVersion: "1.6.4"), as: UTF8.self)
+            try requireRegression(!exported.contains("private-secret-user") && !exported.contains("confidential-project")
+                                  && exported.contains("mainThreadHitch") && exported.contains("LLM Usage"),
+                                  "Watchdog failed to sanitize private path from stack frames")
+            watchdog.reset(clearDisk: true)
+            try requireRegression(watchdog.summary().sampleCount == 0 && watchdog.summary().anomalyCount == 0,
+                                  "Watchdog reset left stale metrics")
+        }
     }
 }

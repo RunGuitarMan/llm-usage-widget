@@ -127,16 +127,21 @@ enum CCUsageDecoder {
 
     private static func parseDate(_ string: String?, timezone: String) -> Date? {
         guard let string else { return nil }
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let value = iso.date(from: string) { return value }
-        iso.formatOptions = [.withInternetDateTime]
-        if let value = iso.date(from: string) { return value }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.timeZone = TimeZone(identifier: timezone)
-        formatter.dateFormat = "yyyy-MM-dd"
+        if let fast = FastISO8601.parse(string) { return fast }
+        let key = "LLMUsage.CCUsageDecoder.day.\(timezone)"
+        let dict = Thread.current.threadDictionary
+        let formatter: DateFormatter
+        if let existing = dict[key] as? DateFormatter {
+            formatter = existing
+        } else {
+            let created = DateFormatter()
+            created.locale = Locale(identifier: "en_US_POSIX")
+            created.calendar = Calendar(identifier: .gregorian)
+            created.timeZone = TimeZone(identifier: timezone)
+            created.dateFormat = "yyyy-MM-dd"
+            dict[key] = created
+            formatter = created
+        }
         return formatter.date(from: string)
     }
 }

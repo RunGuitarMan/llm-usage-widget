@@ -26,13 +26,66 @@ struct TranscriptTextPreview {
     }
 }
 
+final class TranscriptParsedJSON: @unchecked Sendable {
+    let object: [String: Any]
+    private let lock = NSLock()
+    private var cachedText: String?
+    private let prettyPrinted: Bool
+
+    init(_ object: [String: Any], prettyPrinted: Bool) {
+        self.object = object
+        self.prettyPrinted = prettyPrinted
+    }
+
+    var text: String {
+        lock.lock(); defer { lock.unlock() }
+        if let cachedText { return cachedText }
+        let rendered: String
+        if prettyPrinted {
+            rendered = TranscriptJSON.render(object)
+        } else if let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) {
+            rendered = String(decoding: data, as: UTF8.self)
+        } else {
+            rendered = TranscriptJSON.render(object)
+        }
+        cachedText = rendered
+        return rendered
+    }
+}
+
 /// Events share immutable source records. A parallel tool response must not be
 /// copied into a new, concatenated string for every tool in that response.
 struct TranscriptRecord: Identifiable, Sendable {
     let id = UUID()
-    let text: String
+    private let rawText: String?
+    private let parsed: TranscriptParsedJSON?
     var sequence = 0
     var origin: String? = nil
+
+    var text: String { rawText ?? parsed?.text ?? "" }
+
+    var parsedObject: [String: Any] {
+        if let parsed { return parsed.object }
+        guard let rawText, !rawText.isEmpty,
+              let value = (try? JSONSerialization.jsonObject(with: Data(rawText.utf8))) as? [String: Any] else {
+            return [:]
+        }
+        return value
+    }
+
+    init(text: String, sequence: Int = 0, origin: String? = nil) {
+        self.rawText = text
+        self.parsed = nil
+        self.sequence = sequence
+        self.origin = origin
+    }
+
+    init(object: [String: Any], prettyPrinted: Bool = true, sequence: Int = 0, origin: String? = nil) {
+        self.rawText = nil
+        self.parsed = TranscriptParsedJSON(object, prettyPrinted: prettyPrinted)
+        self.sequence = sequence
+        self.origin = origin
+    }
 }
 
 struct TranscriptEvent: Identifiable, Sendable {
@@ -152,6 +205,191 @@ struct SessionTranscript: Sendable {
     }
 }
 
+enum FastISO8601 {
+    private static let fractionalKey = "LLMUsage.ISO8601.fractional"
+    private static let plainKey = "LLMUsage.ISO8601.plain"
+
+    /// Zero-allocation ASCII parser for standard RFC 3339 / ISO-8601 timestamps,
+    /// with thread-local Foundation fallback for non-standard calendar forms.
+    static func parse(_ text: String) -> Date? {
+        if let fast = parseASCII(text) { return fast }
+        return fallback(text)
+    }
+
+    private static func fallback(_ text: String) -> Date? {
+        let dict = Thread.current.threadDictionary
+        let fractional: ISO8601DateFormatter
+        if let existing = dict[fractionalKey] as? ISO8601DateFormatter {
+            fractional = existing
+        } else {
+            let created = ISO8601DateFormatter()
+            created.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            dict[fractionalKey] = created
+            fractional = created
+        }
+        if let date = fractional.date(from: text) { return date }
+        let plain: ISO8601DateFormatter
+        if let existing = dict[plainKey] as? ISO8601DateFormatter {
+            plain = existing
+        } else {
+            let created = ISO8601DateFormatter()
+            dict[plainKey] = created
+            plain = created
+        }
+        return plain.date(from: text)
+    }
+
+    private static func parseASCII(_ text: String) -> Date? {
+        let utf8 = text.utf8
+        return utf8.withContiguousStorageIfAvailable { buf -> Date? in
+            parseBytes(buf)
+        } ?? parseBytes(Array(text.utf8))
+    }
+
+    private static func parseBytes<C: RandomAccessCollection>(_ bytes: C) -> Date? where C.Element == UInt8, C.Index == Int {
+        let count = bytes.count
+        // Minimum: YYYY-MM-DDTHH:MM:SSZ (20 bytes)
+        guard count >= 20 else { return nil }
+        func digit(_ index: Int) -> Int? {
+            let b = bytes[index]
+            return (48...57).contains(b) ? Int(b - 48) : nil
+        }
+        func two(_ index: Int) -> Int? {
+            guard let a = digit(index), let b = digit(index + 1) else { return nil }
+            return a * 10 + b
+        }
+        func four(_ index: Int) -> Int? {
+            guard let hi = two(index), let lo = two(index + 2) else { return nil }
+            return hi * 100 + lo
+        }
+        guard bytes[4] == 45, bytes[7] == 45,
+              (bytes[10] == 84 || bytes[10] == 116 || bytes[10] == 32),
+              bytes[13] == 58, bytes[16] == 58,
+              let year = four(0), year >= 1,
+              let month = two(5), (1...12).contains(month),
+              let day = two(8),
+              let hour = two(11), (0...23).contains(hour),
+              let minute = two(14), (0...59).contains(minute),
+              let second = two(17), (0...59).contains(second) else { return nil }
+
+        let isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+        let maxDay: Int
+        switch month {
+        case 2: maxDay = isLeap ? 29 : 28
+        case 4, 6, 9, 11: maxDay = 30
+        default: maxDay = 31
+        }
+        guard day >= 1, day <= maxDay else { return nil }
+
+        var idx = 19
+        var fracNum: UInt64 = 0
+        var fracDenom: Double = 1.0
+        if idx < count && (bytes[idx] == 46 || bytes[idx] == 44) {
+            idx += 1
+            let fracStart = idx
+            while idx < count, let d = digit(idx) {
+                if idx - fracStart < 9 {
+                    fracNum = fracNum * 10 + UInt64(d)
+                    fracDenom *= 10.0
+                }
+                idx += 1
+            }
+            guard idx > fracStart else { return nil }
+        }
+        let fractionSeconds = fracNum > 0 ? Double(fracNum) / fracDenom : 0.0
+
+        guard idx < count else { return nil }
+        var offsetSeconds = 0
+        let tzByte = bytes[idx]
+        if tzByte == 90 || tzByte == 122 {
+            idx += 1
+            guard idx == count else { return nil }
+        } else if tzByte == 43 || tzByte == 45 {
+            let sign = tzByte == 43 ? 1 : -1
+            idx += 1
+            guard idx + 2 <= count, let tzHour = two(idx), (0...23).contains(tzHour) else { return nil }
+            idx += 2
+            var tzMin = 0
+            if idx < count {
+                if bytes[idx] == 58 { idx += 1 }
+                guard idx + 2 == count, let m = two(idx), (0...59).contains(m) else { return nil }
+                tzMin = m
+                idx += 2
+            }
+            guard idx == count else { return nil }
+            offsetSeconds = sign * (tzHour * 3600 + tzMin * 60)
+        } else {
+            return nil
+        }
+
+        // Proleptic Gregorian days since 1970-01-01 (Howard Hinnant's algorithm).
+        let y = year - (month <= 2 ? 1 : 0)
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        let days = era * 146097 + doe - 719468
+
+        let wholeSeconds = days * 86400 + hour * 3600 + minute * 60 + second - offsetSeconds
+        return Date(timeIntervalSince1970: Double(wholeSeconds) + fractionSeconds)
+    }
+
+    /// Quantizes `date` to integer microseconds and formats `YYYY-MM-DDTHH:MM:SS.ffffffZ`
+    /// without Foundation formatter allocations.
+    static func formatMicrosUTC(_ date: Date) -> String {
+        let micros = Int64((date.timeIntervalSince1970 * 1_000_000).rounded())
+        let fraction = Int((micros % 1_000_000 + 1_000_000) % 1_000_000)
+        let totalSeconds = (micros - Int64(fraction)) / 1_000_000
+        let secOfDay = Int(((totalSeconds % 86_400) + 86_400) % 86_400)
+        let days = (totalSeconds - Int64(secOfDay)) / 86_400
+        let z = days + 719_468
+        let era = (z >= 0 ? z : z - 146_096) / 146_097
+        let doe = z - era * 146_097
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+        var year = Int(yoe + era * 400)
+        let doy = Int(doe - (365 * yoe + yoe / 4 - yoe / 100))
+        let mp = (5 * doy + 2) / 153
+        let day = doy - (153 * mp + 2) / 5 + 1
+        let month = mp + (mp < 10 ? 3 : -9)
+        if month <= 2 { year += 1 }
+        guard (1...9999).contains(year) else {
+            let whole = Date(timeIntervalSince1970: Double(totalSeconds)).ISO8601Format()
+            return String(whole.dropLast()) + String(format: ".%06dZ", fraction)
+        }
+        let hour = secOfDay / 3_600
+        let minute = (secOfDay % 3_600) / 60
+        let second = secOfDay % 60
+        var buf = [UInt8](repeating: 0, count: 27)
+        buf[0] = UInt8(48 + (year / 1_000) % 10)
+        buf[1] = UInt8(48 + (year / 100) % 10)
+        buf[2] = UInt8(48 + (year / 10) % 10)
+        buf[3] = UInt8(48 + year % 10)
+        buf[4] = 45
+        buf[5] = UInt8(48 + month / 10)
+        buf[6] = UInt8(48 + month % 10)
+        buf[7] = 45
+        buf[8] = UInt8(48 + day / 10)
+        buf[9] = UInt8(48 + day % 10)
+        buf[10] = 84
+        buf[11] = UInt8(48 + hour / 10)
+        buf[12] = UInt8(48 + hour % 10)
+        buf[13] = 58
+        buf[14] = UInt8(48 + minute / 10)
+        buf[15] = UInt8(48 + minute % 10)
+        buf[16] = 58
+        buf[17] = UInt8(48 + second / 10)
+        buf[18] = UInt8(48 + second % 10)
+        buf[19] = 46
+        var f = fraction
+        for idx in stride(from: 25, through: 20, by: -1) {
+            buf[idx] = UInt8(48 + f % 10)
+            f /= 10
+        }
+        buf[26] = 90
+        return String(decoding: buf, as: UTF8.self)
+    }
+}
+
 enum TranscriptJSON {
     static func object(_ value: Any?) -> [String: Any] { value as? [String: Any] ?? [:] }
     static func string(_ value: Any?) -> String? { value as? String }
@@ -169,9 +407,7 @@ enum TranscriptJSON {
             return Date(timeIntervalSince1970: n > 10_000_000_000 ? n / 1000 : n)
         }
         guard let text = value as? String else { return nil }
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.date(from: text) ?? ISO8601DateFormatter().date(from: text)
+        return FastISO8601.parse(text)
     }
     static func content(_ value: Any?) -> String {
         if let text = value as? String { return text }
@@ -202,7 +438,7 @@ struct TranscriptDecoder {
 
     mutating func append(_ record: [String: Any]) {
         recordSequence += 1
-        let raw = TranscriptRecord(text: TranscriptJSON.render(record), sequence: recordSequence, origin: origin)
+        let raw = TranscriptRecord(object: record, prettyPrinted: true, sequence: recordSequence, origin: origin)
         let type = record["type"] as? String ?? ""
         let timestamp = TranscriptJSON.date(record["timestamp"] ?? record["created_at"] ?? record["time_created"] ?? record["time"])
         if source == "claude", let decoded = TranscriptServiceEvent.decode(record) {

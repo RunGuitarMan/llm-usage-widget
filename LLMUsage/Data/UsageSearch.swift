@@ -165,6 +165,23 @@ struct SessionSearchRequest: Equatable, Sendable {
     var query = ""
     var model = ""
     var sort = SessionSort.cost
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        guard lhs.sort == rhs.sort,
+              lhs.source == rhs.source,
+              lhs.model == rhs.model,
+              lhs.query == rhs.query,
+              lhs.sessions.count == rhs.sessions.count else {
+            return false
+        }
+        if lhs.sessions.isEmpty { return true }
+        let sameBuffer = lhs.sessions.withUnsafeBufferPointer { lBuf in
+            rhs.sessions.withUnsafeBufferPointer { rBuf in
+                lBuf.baseAddress != nil && lBuf.baseAddress == rBuf.baseAddress
+            }
+        }
+        return sameBuffer || lhs.sessions == rhs.sessions
+    }
 }
 
 struct SessionSearchResult: Sendable {

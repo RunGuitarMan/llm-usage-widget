@@ -125,7 +125,7 @@ enum TranscriptTimingParser {
         // This first pass also handles item_completed arriving before response_item.
         for record in records {
             try Task.checkCancellation()
-            let root = object(record.text), payload = TranscriptJSON.object(root["payload"])
+            let root = record.parsedObject, payload = TranscriptJSON.object(root["payload"])
             attribution.observe(record, root: root, source: source)
             let type = root["type"] as? String
             if source == "claude" {
@@ -203,7 +203,7 @@ enum TranscriptTimingParser {
 
         for record in records {
             try Task.checkCancellation()
-            let root = object(record.text), payload = TranscriptJSON.object(root["payload"])
+            let root = record.parsedObject, payload = TranscriptJSON.object(root["payload"])
             if source == "codex", root["type"] as? String == "event_msg", payload["type"] as? String == "item_completed" {
                 let item = TranscriptJSON.object(payload["item"])
                 let type = item["type"] as? String ?? ""

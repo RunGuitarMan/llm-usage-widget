@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "ccusage": {
-    "version": "20.0.26-llmusage.4",
+    "version": "20.0.26-llmusage.5",
     "upstreamVersion": "20.0.26",
     "contractVersion": 3,
     "architecture": "arm64",
@@ -12,7 +12,7 @@
     },
     "patch": {
       "path": "Configuration/Patches/ccusage-20.0.26-response-boundaries.patch",
-      "sha256": "2c20bd129611fc5e68d0f15ccf4cbea7f8db430313a149e5f616121e04516d90"
+      "sha256": "d82c5a07d4f2064b1fcd5375c261a933d50e0b89c099dcc213d00b0bf163984b"
     },
     "rust": {
       "version": "1.97.1",
