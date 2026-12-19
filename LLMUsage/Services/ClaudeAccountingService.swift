@@ -386,7 +386,7 @@ struct ClaudeAccountingService: Sendable {
         let maximumBytes = TranscriptService.maximumBytes
         var readBytes = 0, retainedBytes = 0
         var events: [TranscriptEvent] = []
-        var hasSnapshot = false, hasPlaceholder = false, hasInvalidLine = false
+        var hasSnapshot = false, hasForeignSnapshot = false, hasPlaceholder = false, hasInvalidLine = false
         var origin = file.path
         func consume(_ line: Data) throws {
             try Task.checkCancellation()
@@ -396,15 +396,21 @@ struct ClaudeAccountingService: Sendable {
                     guard let root = try JSONSerialization.jsonObject(with: line) as? [String: Any] else {
                         return .success(nil)
                     }
+                    var acceptModelUsage = true
                     if root["modelUsage"] != nil {
-                        guard root["sessionId"] as? String == sessionID else {
-                            return .failure(UsageError.malformedJSON("Session accounting identity mismatch"))
+                        if root["sessionId"] as? String == sessionID {
+                            hasSnapshot = true
+                        } else {
+                            // Forked sessions retain parent cost-state rows under the
+                            // parent sessionId. Reject those totals without aborting
+                            // transcript/telemetry reconciliation for this session.
+                            hasForeignSnapshot = true
+                            acceptModelUsage = false
                         }
-                        hasSnapshot = true
                     }
                     var row: [String: Any] = [:]
                     row.reserveCapacity(min(root.count, Self.retainedRootKeys.count + 2))
-                    for (key, value) in root where Self.retainedRootKeys.contains(key) {
+                    for (key, value) in root where Self.retainedRootKeys.contains(key) && (acceptModelUsage || key != "modelUsage") {
                         row[key] = value
                     }
                     if let attachment = root["attachment"] as? [String: Any], let attachType = attachment["type"] {
@@ -484,9 +490,21 @@ struct ClaudeAccountingService: Sendable {
             }
         } else {
             // Without a total or a placeholder the CLI baseline is already complete.
-            guard hasSnapshot || hasPlaceholder else { return nil }
+            guard hasSnapshot || hasForeignSnapshot || hasPlaceholder else { return nil }
         }
-        var annotated = try TranscriptUsageParser.annotate(.init(events: events, usageUncertain: hasInvalidLine), source: "claude")
+        if hasForeignSnapshot {
+            // Do not apply post-fork cumulative totals against pre-fork messages.
+            events = events.map { event in
+                var copy = event
+                copy.records = event.records.map { record in
+                    var obj = record.parsedObject
+                    guard obj.removeValue(forKey: "modelUsage") != nil else { return record }
+                    return TranscriptRecord(object: obj, prettyPrinted: false, sequence: record.sequence, origin: record.origin)
+                }
+                return copy
+            }
+        }
+        var annotated = try TranscriptUsageParser.annotate(.init(events: events, usageUncertain: hasInvalidLine || hasForeignSnapshot, usageHasUnscopedUncertainty: hasInvalidLine || hasForeignSnapshot), source: "claude")
         annotated.claudeSessionID = ClaudeTelemetrySanitizer.session(sessionID)
         return annotated
     }

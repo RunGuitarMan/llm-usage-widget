@@ -217,6 +217,93 @@ enum ClaudeTelemetryAccountingScenarios {
             let normalized = ClaudeTelemetryAccounting.recover(aliased, sessionID: sid, events: [api])
             try require(normalized.requests[0].model == "anthropic/claude-opus-5.5" && total(normalized).input == 100, "Original tariff alias not retained")
         }
+        await check("Telemetry accounting: anthropic/ aliases resolve first-party tariffs despite reseller markup and float drift") {
+            let gatewayModel = "anthropic/claude-opus-5.5"
+            let catalogRates: [String: [String: Double]] = [
+                "claude-opus-5-5": ["inputCostPerToken": 4e-6, "outputCostPerToken": 2e-5, "cacheReadInputTokenCost": 2e-7, "cacheCreationInputTokenCost": 5e-6],
+                "anthropic.claude-opus-5-5": ["inputCostPerToken": 4e-6, "outputCostPerToken": 2e-5, "cacheReadInputTokenCost": 2e-7, "cacheCreationInputTokenCost": 5e-6],
+                "perplexity/anthropic/claude-opus-5-5": ["inputCostPerToken": 4e-6, "outputCostPerToken": 2e-5, "cacheReadInputTokenCost": 2e-7, "cacheCreationInputTokenCost": 4e-6 * 1.25],
+                "kyma/claude-opus-5.5": ["inputCostPerToken": 5.4e-6, "outputCostPerToken": 2.7e-5, "cacheReadInputTokenCost": 2.7e-7, "cacheCreationInputTokenCost": 6.75e-6],
+                "replicate/anthropic/claude-opus-5.5": ["inputCostPerToken": 4e-6, "outputCostPerToken": 2e-5, "cacheReadInputTokenCost": 4e-7, "cacheCreationInputTokenCost": 5e-6],
+                "us-gov.anthropic.claude-opus-5-5": ["inputCostPerToken": 4.8e-6, "outputCostPerToken": 2.4e-5, "cacheReadInputTokenCost": 2.4e-7, "cacheCreationInputTokenCost": 6e-6],
+                "openrouter/anthropic/claude-opus-5.5:batch": ["inputCostPerToken": 2e-6, "outputCostPerToken": 1e-5, "cacheReadInputTokenCost": 1e-7, "cacheCreationInputTokenCost": 2.5e-6]
+            ]
+            try require(ClaudeTelemetryReconciler.rate(for: gatewayModel, in: catalogRates)?["inputCostPerToken"] == 4e-6, "First-party anthropic/ tariff blocked by resellers")
+            try require(ClaudeTelemetryReconciler.rate(for: "kyma/claude-opus-5.5", in: catalogRates)?["inputCostPerToken"] == 5.4e-6, "Exact reseller tariff lost")
+            try require(ClaudeTelemetryReconciler.rate(for: "custom-reseller/claude-opus-5.5", in: catalogRates) == nil, "Unknown reseller guessed first-party tariff")
+
+            var mainRow = row("main-1", tokens: [2, 244, 0, 59328]); mainRow["message"] = ["id": "main-1", "role": "assistant", "model": gatewayModel,
+                "stop_reason": "end_turn", "content": [["type": "text", "text": "Synthetic"]],
+                "usage": ["input_tokens": 2, "output_tokens": 244, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 59328,
+                          "cache_creation": ["ephemeral_5m_input_tokens": 59328, "ephemeral_1h_input_tokens": 0], "speed": "standard"]]
+            var placeholderRow = row("sub-placeholder", tokens: nil, at: date.addingTimeInterval(5))
+            placeholderRow["isSidechain"] = true
+            placeholderRow["message"] = ["id": "sub-placeholder", "role": "assistant", "model": gatewayModel,
+                "content": [["type": "text", "text": "Synthetic"]],
+                "usage": ["input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0]]
+            let baseline = try decode([mainRow, placeholderRow])
+
+            var mainEvent = event("main-1", tokens: [2, 244, 0, 59328]); mainEvent.model = gatewayModel; mainEvent.costUSD = "0.301528"; mainEvent.source = .main
+            var subCompleted = event("sub-placeholder", tokens: [2, 196, 73456, 294], at: date.addingTimeInterval(5))
+            subCompleted.model = gatewayModel; subCompleted.costUSD = "0.0200892"; subCompleted.source = .other
+            var subAdded = event("sub-background", tokens: [5885, 23, 58736, 298], at: date.addingTimeInterval(10))
+            subAdded.model = gatewayModel; subAdded.costUSD = "0.0372372"; subAdded.source = .other
+
+            let recovered = ClaudeTelemetryAccounting.recover(baseline, sessionID: sid, events: [mainEvent, subCompleted, subAdded], rates: catalogRates)
+            try require(!recovered.usageUncertain && !recovered.hasUnknownCounters(on: nil), "Subagent cache-write calls failed TTL recovery")
+            try require(recovered.requests.count == 3 && tokens(total(recovered)) == [5889, 463, 132192, 59920], "Subagent tokens missing: \(tokens(total(recovered)))")
+        }
+        await check("Telemetry accounting: later requestless proxy burst does not erase earlier days or incompatible windows") {
+            let gatewayModel = "anthropic/claude-opus-5.5"
+            let rates: [String: [String: Double]] = [
+                "claude-opus-5-5": ["inputCostPerToken": 4e-6, "outputCostPerToken": 2e-5, "cacheReadInputTokenCost": 2e-7, "cacheCreationInputTokenCost": 5e-6],
+                "kyma/claude-opus-5.5": ["inputCostPerToken": 5.4e-6, "outputCostPerToken": 2.7e-5, "cacheReadInputTokenCost": 2.7e-7, "cacheCreationInputTokenCost": 6.75e-6]
+            ]
+            let day1Time = TranscriptJSON.date("2026-12-16T15:50:00Z")!
+            let day2Morning = TranscriptJSON.date("2026-12-17T07:13:00Z")!
+            let day2Afternoon = TranscriptJSON.date("2026-12-17T12:45:00Z")!
+            let day1 = UsageDay(date: day1Time, timezone: "UTC")
+            let day2 = UsageDay(date: day2Morning, timezone: "UTC")
+
+            func gatewayRow(_ id: String?, tokens t: [Int64], at time: Date) -> [String: Any] {
+                var r: [String: Any] = ["type": "assistant", "sessionId": sid, "timestamp": time.ISO8601Format(),
+                    "message": ["id": id ?? "requestless-msg", "role": "assistant", "model": gatewayModel, "stop_reason": "end_turn",
+                                "content": [["type": "text", "text": "Synthetic"]],
+                                "usage": ["input_tokens": t[0], "output_tokens": t[1], "cache_read_input_tokens": t[2],
+                                          "cache_creation_input_tokens": t[3], "speed": "standard"]]]
+                if let id { r["requestId"] = id }
+                return r
+            }
+            let transcript = try decode([
+                gatewayRow("d1-main", tokens: [2, 100, 10000, 500], at: day1Time),
+                gatewayRow("d2-main", tokens: [2, 150, 20000, 600], at: day2Morning),
+                gatewayRow(nil, tokens: [4, 14428, 0, 338198], at: day2Afternoon)
+            ])
+            func gatewayEvent(_ id: String?, tokens t: [Int64], cost: String, at time: Date) -> ClaudeTelemetryEvent {
+                .init(sessionID: sid, kind: .apiRequest, requestID: id, timestamp: time, receivedAt: time,
+                      model: gatewayModel, input: t[0], output: t[1], cacheRead: t[2], cacheWrite: t[3],
+                      costUSD: cost, speed: .normal, source: .other)
+            }
+            let allEvents = [
+                gatewayEvent("d1-main", tokens: [2, 100, 10000, 500], cost: "0.006508", at: day1Time),
+                gatewayEvent("d1-sub", tokens: [1000, 20, 50000, 300], cost: "0.0159", at: day1Time.addingTimeInterval(10)),
+                gatewayEvent("d2-main", tokens: [2, 150, 20000, 600], cost: "0.010008", at: day2Morning),
+                gatewayEvent("d2-sub", tokens: [1449, 22, 197649, 328], cost: "0.0474058", at: day2Morning.addingTimeInterval(12)),
+                gatewayEvent(nil, tokens: [4, 14428, 0, 338198], cost: "1.979566", at: day2Afternoon)
+            ]
+
+            let day1Recovered = ClaudeTelemetryAccounting.recover(transcript, sessionID: sid, events: allEvents, day: day1, rates: rates)
+            let day1Summary = TranscriptUsageSummary(transcript: day1Recovered, day: day1, policy: .init())
+            try require(!day1Recovered.usageIsUncertain(on: day1) && day1Summary.requests.count == 2 && day1Summary.reported.input == 1002,
+                        "Next-day requestless row erased Day 1 subagent recovery")
+
+            let wholeSessionRecovered = ClaudeTelemetryAccounting.recover(transcript, sessionID: sid, events: allEvents, rates: rates)
+            try require(!wholeSessionRecovered.usageIsUncertain(on: day1) && wholeSessionRecovered.usageIsUncertain(on: day2),
+                        "Whole-session recovery misattributed Day 2 requestless uncertainty to Day 1")
+            let day2Summary = TranscriptUsageSummary(transcript: wholeSessionRecovered, day: day2, policy: .init())
+            try require(day2Summary.requests.count == 3 && day2Summary.reported.input == 1455,
+                        "Day 2 morning identified subagent call lost or afternoon requestless row duplicated: \(day2Summary.requests.count)")
+        }
         await check("Telemetry accounting: cache-write TTL stays explicit and fast tier is preserved") {
             let original = try decode([row("call", tokens: nil)])
             var cached = event("call"); cached.cacheWrite = 10

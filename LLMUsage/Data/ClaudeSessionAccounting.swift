@@ -16,12 +16,19 @@ enum ClaudeSessionAccounting {
 
     private struct Total: Equatable {
         var input: Int64 = 0, output: Int64 = 0, read: Int64 = 0, write: Int64 = 0, cost: Double = 0
+        var splitKnown = false, write5m: Int64 = 0, write1h: Int64 = 0
         static func - (lhs: Total, rhs: Total) -> Total {
-            .init(input: lhs.input - rhs.input, output: lhs.output - rhs.output, read: lhs.read - rhs.read,
-                  write: lhs.write - rhs.write, cost: lhs.cost - rhs.cost)
+            let remWrite = lhs.write - rhs.write
+            let rem5m = lhs.write5m - rhs.write5m
+            let rem1h = lhs.write1h - rhs.write1h
+            let validSplit = lhs.splitKnown && rhs.splitKnown && rem5m >= 0 && rem1h >= 0 && rem5m + rem1h == remWrite
+            return .init(input: lhs.input - rhs.input, output: lhs.output - rhs.output, read: lhs.read - rhs.read,
+                         write: remWrite, cost: lhs.cost - rhs.cost,
+                         splitKnown: validSplit, write5m: validSplit ? rem5m : 0, write1h: validSplit ? rem1h : 0)
         }
         var isNonNegative: Bool { input >= 0 && output >= 0 && read >= 0 && write >= 0 && cost >= -1e-9 }
         var isEmpty: Bool { input == 0 && output == 0 && read == 0 && write == 0 }
+        static let zeroKnownSplit = Total(splitKnown: true)
     }
 
     private struct Snapshot {
@@ -152,6 +159,7 @@ enum ClaudeSessionAccounting {
         }
 
         let fields = ["inputTokens", "outputTokens", "cacheCreationInputTokens", "cacheReadInputTokens"]
+        let splitFields = ["cacheCreationEphemeral5mInputTokens", "cacheCreationEphemeral1hInputTokens"]
         var baseline: [String: Total] = [:]
         var previous: Snapshot?
         var assigned = Set<Int>(), covered = Set<Int>()
@@ -165,11 +173,19 @@ enum ClaudeSessionAccounting {
                 let key = canonical(name), raw = TranscriptJSON.object(value)
                 guard snapshot.totals[key] == nil,
                       let counts = TranscriptUsageParser.numbers(raw, keys: fields), counts.count == 4,
+                      let splitCounts = TranscriptUsageParser.numbers(raw, keys: splitFields),
                       let searches = raw["webSearchRequests"].flatMap(TranscriptUsageParser.number), searches == 0,
                       let price = raw["costUSD"] as? NSNumber, CFGetTypeID(price) != CFBooleanGetTypeID(),
                       price.doubleValue.isFinite, price.doubleValue >= 0 else { parsed = false; break }
+                let writeTotal = counts[fields[2]]!
+                let hasExplicitSplit = splitCounts.count == 2
+                let w5 = splitCounts[splitFields[0], default: 0]
+                let w1 = splitCounts[splitFields[1], default: 0]
+                if hasExplicitSplit && w5 + w1 != writeTotal { parsed = false; break }
+                let splitKnown = writeTotal == 0 || hasExplicitSplit
                 snapshot.totals[key] = .init(input: counts[fields[0]]!, output: counts[fields[1]]!, read: counts[fields[3]]!,
-                                             write: counts[fields[2]]!, cost: price.doubleValue)
+                                             write: writeTotal, cost: price.doubleValue,
+                                             splitKnown: splitKnown, write5m: splitKnown ? w5 : 0, write1h: splitKnown ? w1 : 0)
                 snapshot.names[key] = name
             }
             // A foreign or malformed total is not evidence of a segment boundary.
@@ -199,9 +215,18 @@ enum ClaudeSessionAccounting {
                 guard let time = request.timestamp else { valid = false; continue }
                 if segmentMinDate == nil || time < segmentMinDate! { segmentMinDate = time }
                 if segmentMaxDate == nil || time > segmentMaxDate! { segmentMaxDate = time }
-                var total = observed[key] ?? .init()
+                var total = observed[key] ?? .zeroKnownSplit
                 total.input += request.usage.input; total.output += request.usage.output
                 total.read += request.usage.cacheRead; total.write += request.usage.cacheCreate
+                if request.usage.cacheCreate > 0 {
+                    if request.billing.cacheCreation.values.reduce(0, +) == request.usage.cacheCreate {
+                        let h1 = request.billing.cacheCreation["ephemeral_1h_input_tokens", default: 0]
+                        total.write5m += request.usage.cacheCreate - h1
+                        total.write1h += h1
+                    } else {
+                        total.splitKnown = false
+                    }
+                }
                 observed[key] = total
             }
             if !Set(observed.keys).isSubset(of: snapshot.totals.keys) || !ambiguousNames.isDisjoint(with: observed.keys)
@@ -212,7 +237,7 @@ enum ClaudeSessionAccounting {
                 guard Set(base.keys).isSubset(of: snapshot.totals.keys) else { return nil }
                 var output: [String: Total] = [:]
                 for (key, total) in snapshot.totals {
-                    var remainder = total - (base[key] ?? .init()) - (observed[key] ?? .init())
+                    var remainder = total - (base[key] ?? .zeroKnownSplit) - (observed[key] ?? .zeroKnownSplit)
                     guard remainder.isNonNegative else { return nil }
                     remainder.cost = max(0, total.cost - (base[key]?.cost ?? 0))
                     output[key] = remainder
@@ -229,9 +254,12 @@ enum ClaudeSessionAccounting {
                     guard let first = segmentMinDate, let last = segmentMaxDate else { valid = false; break }
                     let model = tariffNames[key] ?? snapshot.names[key].map { $0.hasSuffix("[1m]") ? String($0.dropLast(4)) : $0 } ?? key
                     let shared = segment.filter { canonical(original.requests[$0].model) == key }.map { original.requests[$0].id }
+                    let cacheCreation: [String: Int64] = (value.write > 0 && value.splitKnown)
+                        ? ["ephemeral_5m_input_tokens": value.write5m, "ephemeral_1h_input_tokens": value.write1h]
+                        : [:]
                     proposals.append(.init(id: "request-accounting-\(record.sequence)-\(proposals.count)", model: model,
                         timestamp: last, eventIDs: [], billing: .init(tokens: ["input_tokens": value.input, "output_tokens": value.output,
-                            "cache_read_input_tokens": value.read, "cache_creation_input_tokens": value.write]),
+                            "cache_read_input_tokens": value.read, "cache_creation_input_tokens": value.write], cacheCreation: cacheCreation),
                         usage: .init(input: value.input, output: value.output, cacheCreate: value.write, cacheRead: value.read, costIsIncomplete: true),
                         sequence: record.sequence, accountingIntervalStart: first, accountingIntervalEnd: last,
                         snapshotCost: value.cost, snapshotCoveredIDs: shared))
@@ -271,15 +299,17 @@ enum ClaudeSessionAccounting {
         for index in transcript.requests.indices {
             let request = transcript.requests[index]
             guard request.isSupplemental, let delta = request.snapshotCost else { continue }
+            let alreadySplit = request.usage.cacheCreate > 0
+                && request.billing.cacheCreation.values.reduce(0, +) == request.usage.cacheCreate
             guard let rate = ClaudeTelemetryReconciler.rate(for: request.model, in: rates) else {
-                if request.usage.cacheCreate > 0 { fallback = true }
+                if request.usage.cacheCreate > 0 && !alreadySplit { fallback = true }
                 continue
             }
             if ClaudeCacheTTL.isTiered(rate), request.usage.input + request.usage.cacheRead + request.usage.cacheCreate > 200_000 {
                 // A tiered tariff cannot be applied to an aggregate faithfully.
                 transcript.markUsageUncertain(at: request.timestamp)
             }
-            guard request.usage.cacheCreate > 0 else { continue }
+            guard request.usage.cacheCreate > 0, !alreadySplit else { continue }
             var shared = 0.0
             var solvable = true
             for id in request.snapshotCoveredIDs {

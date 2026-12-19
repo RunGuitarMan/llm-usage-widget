@@ -68,8 +68,10 @@ struct TranscriptUsageSummary: Sendable {
     var included = TokenUsage.zero
     var tools: [TranscriptToolSummary] = []
     var unknownDates = 0
+    var selectedDay: UsageDay?
 
     init(transcript: SessionTranscript, day: UsageDay?, policy: ModelExclusionPolicy) {
+        self.selectedDay = day
         unknownDates = transcript.requests.filter { $0.timestamp == nil && !$0.isReplay }.count
         requests = transcript.requests.filter { request in
             guard !request.isReplay else { return false }
@@ -118,7 +120,8 @@ struct TranscriptUsageSummary: Sendable {
     }
 
     func reconciles(with expected: TokenUsage, transcript: SessionTranscript) -> Bool {
-        !transcript.imported && !transcript.usageUncertain && unknownDates == 0
+        let isUncertain = selectedDay.map { transcript.usageIsUncertain(on: $0) } ?? transcript.usageUncertain
+        return !transcript.imported && !isUncertain && unknownDates == 0
             && reported.costIsIncomplete != true && expected.costIsIncomplete != true
             && TokenCategory.allCases.allSatisfy { reported.value(for: $0) == expected.value(for: $0) }
             && abs(reported.cost - expected.cost) <= max(0.000001, abs(expected.cost) * 1e-9)
