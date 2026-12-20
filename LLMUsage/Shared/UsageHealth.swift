@@ -291,15 +291,4 @@ enum UsageHealth {
         let title = first.localizedTitle(language: language)
         return problems.count == 1 ? title : L10n.text("\(title) · ещё \(problems.count - 1)", language: language)
     }
-
-    static func widgetDestination(isSmallFamily: Bool, hasSnapshot: Bool, hasHistory: Bool,
-                                  sessionsDay: UsageDay?, isSessionsVariant: Bool,
-                                  problems: [UsageProblem]) -> UsageRoute {
-        if !hasSnapshot, let first = problems.first { return .problem(first.reference) }
-        if isSmallFamily, let urgent = problems.first(where: { !$0.isInformational }) {
-            return .problem(urgent.reference)
-        }
-        if !hasSnapshot && !hasHistory { return .settings }
-        return isSessionsVariant ? (sessionsDay.map { .datedSessions($0) } ?? .sessions) : .overview
-    }
 }

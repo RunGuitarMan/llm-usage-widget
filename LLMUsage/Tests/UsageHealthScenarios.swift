@@ -366,17 +366,17 @@ enum UsageHealthScenarios {
             let costOnly = [UsageProblem(reference: .init(kind: .cost, day: today), models: ["custom/unknown"], costReasons: [.missingPrice])]
             let historyOnly = [UsageProblem(reference: .init(kind: .history), missingDays: [today.adding(days: -1)])]
             let urgentStale = [UsageProblem(reference: .init(kind: .stale, day: today))]
-            try requireHealth(UsageHealth.widgetDestination(isSmallFamily: true, hasSnapshot: true, hasHistory: true,
-                                                            sessionsDay: today, isSessionsVariant: false, problems: costOnly) == .overview,
+            try requireHealth(UsageRoute.widgetDestination(isSmallFamily: true, hasSnapshot: true, hasHistory: true,
+                                                           sessionsDay: today, isSessionsVariant: false, problems: costOnly) == .overview,
                               "Small widget hijacked click to problem sheet for informational cost note")
-            try requireHealth(UsageHealth.widgetDestination(isSmallFamily: true, hasSnapshot: true, hasHistory: true,
-                                                            sessionsDay: today, isSessionsVariant: true, problems: historyOnly) == .datedSessions(today),
+            try requireHealth(UsageRoute.widgetDestination(isSmallFamily: true, hasSnapshot: true, hasHistory: true,
+                                                           sessionsDay: today, isSessionsVariant: true, problems: historyOnly) == .datedSessions(today),
                               "Small sessions widget hijacked click to problem sheet for informational history note")
-            try requireHealth(UsageHealth.widgetDestination(isSmallFamily: true, hasSnapshot: true, hasHistory: true,
-                                                            sessionsDay: today, isSessionsVariant: false, problems: urgentStale + costOnly) == .problem(.init(kind: .stale, day: today)),
+            try requireHealth(UsageRoute.widgetDestination(isSmallFamily: true, hasSnapshot: true, hasHistory: true,
+                                                           sessionsDay: today, isSessionsVariant: false, problems: urgentStale + costOnly) == .problem(.init(kind: .stale, day: today)),
                               "Small widget ignored urgent operational problem")
-            try requireHealth(UsageHealth.widgetDestination(isSmallFamily: true, hasSnapshot: false, hasHistory: false,
-                                                            sessionsDay: nil, isSessionsVariant: false, problems: costOnly) == .problem(.init(kind: .cost, day: today)),
+            try requireHealth(UsageRoute.widgetDestination(isSmallFamily: true, hasSnapshot: false, hasHistory: false,
+                                                           sessionsDay: nil, isSessionsVariant: false, problems: costOnly) == .problem(.init(kind: .cost, day: today)),
                               "Empty small widget ignored available diagnostic")
 
             // Quantified SessionCostDiagnostic localization in RU and EN.

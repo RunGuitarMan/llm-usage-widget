@@ -16,7 +16,7 @@ struct UsageWidgetContent: View {
     var problems: [UsageProblem] = []
 
     var destination: URL {
-        UsageHealth.widgetDestination(
+        UsageRoute.widgetDestination(
             isSmallFamily: family == .systemSmall,
             hasSnapshot: snapshot != nil,
             hasHistory: history != nil,
