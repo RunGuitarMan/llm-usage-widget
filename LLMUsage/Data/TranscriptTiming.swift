@@ -250,7 +250,7 @@ enum TranscriptTimingParser {
                 }
             }
         }
-        return transcript
+        return TranscriptToolDiagnostics.annotate(transcript)
     }
 
     private static func object(_ text: String) -> [String: Any] {

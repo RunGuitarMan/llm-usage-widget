@@ -1,7 +1,234 @@
 import Foundation
 import CoreFoundation
 
-enum TranscriptKind: String, Sendable { case user, assistant, tool, context }
+enum TranscriptKind: String, Sendable { case user, assistant, thinking, tool, context }
+
+enum TranscriptEffort {
+    enum Tier: Int, Comparable, Sendable {
+        case low = 0
+        case medium = 1
+        case high = 2
+        case max = 3
+
+        static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
+    }
+
+    static func normalize(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "_", with: "-")
+            .replacingOccurrences(of: " ", with: "-")
+        switch cleaned {
+        case "minimal", "min": return "minimal"
+        case "extra-low", "extralow", "xlow": return "extra-low"
+        case "low": return "low"
+        case "medium", "med": return "medium"
+        case "high": return "high"
+        case "xhigh", "extra-high", "extrahigh": return "xhigh"
+        case "max", "maximum": return "max"
+        case "ultra": return "ultra"
+        default: return nil
+        }
+    }
+
+    static func fromModel(_ model: String?) -> String? {
+        guard let model else { return nil }
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasSuffix(")"), let open = trimmed.lastIndex(of: "(") {
+            let inside = String(trimmed[trimmed.index(after: open)..<trimmed.index(before: trimmed.endIndex)])
+            if let normalized = normalize(inside) { return normalized }
+        }
+        let lower = trimmed.lowercased()
+        for (suffix, effort) in [
+            ("-extra-low", "extra-low"),
+            ("-extra-high", "xhigh"),
+            ("-xhigh", "xhigh"),
+            ("-minimal", "minimal"),
+            ("-medium", "medium"),
+            ("-high", "high"),
+            ("-low", "low")
+        ] {
+            if lower.hasSuffix(suffix), lower.count > suffix.count {
+                return effort
+            }
+        }
+        return nil
+    }
+
+    static func extract(from message: [String: Any], outer: [String: Any] = [:], model: String? = nil) -> String? {
+        let candidates: [Any?] = [
+            outer["perTurnEffort"],
+            outer["effort"],
+            outer["reasoning_effort"],
+            outer["reasoningEffort"],
+            TranscriptJSON.object(message["output_config"])["effort"],
+            TranscriptJSON.object(outer["output_config"])["effort"],
+            message["perTurnEffort"],
+            message["effort"],
+            message["reasoning_effort"],
+            message["reasoningEffort"],
+            TranscriptJSON.object(message["reasoning"])["effort"],
+            TranscriptJSON.object(outer["reasoning"])["effort"]
+        ]
+        for candidate in candidates {
+            if let normalized = normalize(candidate as? String) { return normalized }
+        }
+        return fromModel(model)
+    }
+
+    static func tier(for effort: String) -> Tier {
+        switch normalize(effort) ?? effort.lowercased() {
+        case "minimal", "extra-low", "low": return .low
+        case "medium": return .medium
+        case "high": return .high
+        case "xhigh", "max", "ultra": return .max
+        default: return .medium
+        }
+    }
+}
+
+struct TranscriptThinking: Equatable, Sendable {
+    enum TokenSource: String, Equatable, Sendable {
+        case recorded
+        case estimated
+    }
+
+    var text: String
+    var isEncrypted: Bool
+    var tokens: Int64?
+    var tokenSource: TokenSource?
+    var outputTokens: Int64?
+    var durationSeconds: Double?
+
+    init(
+        text: String = "",
+        isEncrypted: Bool = false,
+        tokens: Int64? = nil,
+        tokenSource: TokenSource? = nil,
+        outputTokens: Int64? = nil,
+        durationSeconds: Double? = nil
+    ) {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.text = cleaned
+        self.isEncrypted = isEncrypted
+        let validTokens = tokens.flatMap { $0 >= 0 ? $0 : nil }
+        if let validTokens, validTokens > 0 || cleaned.isEmpty {
+            self.tokens = validTokens
+            self.tokenSource = tokenSource ?? .recorded
+        } else if !cleaned.isEmpty {
+            self.tokens = Self.estimateTokens(in: cleaned)
+            self.tokenSource = .estimated
+        } else {
+            self.tokens = nil
+            self.tokenSource = nil
+        }
+        if let outputTokens, outputTokens > 0 {
+            self.outputTokens = max(outputTokens, self.tokens ?? 0)
+        } else {
+            self.outputTokens = nil
+        }
+        if let durationSeconds, durationSeconds.isFinite, durationSeconds > 0, durationSeconds <= 1_000_000_000 {
+            self.durationSeconds = durationSeconds
+        } else {
+            self.durationSeconds = nil
+        }
+    }
+
+    static func estimateTokens(in text: String) -> Int64 {
+        let bytes = text.utf8.count
+        guard bytes > 0 else { return 0 }
+        return max(1, Int64((bytes + 3) / 4))
+    }
+
+    var isMeaningful: Bool {
+        !text.isEmpty || (tokens ?? 0) > 0 || durationSeconds != nil
+    }
+
+    var shareOfOutput: Double? {
+        guard let tokens, tokens > 0, let outputTokens, outputTokens > 0 else { return nil }
+        let total = max(outputTokens, tokens)
+        return Double(tokens) / Double(total)
+    }
+
+    var tokensPerSecond: Double? {
+        guard let tokens, tokens > 0, let durationSeconds, durationSeconds > 0 else { return nil }
+        let rate = Double(tokens) / durationSeconds
+        return rate.isFinite && (rate * 60).isFinite ? rate : nil
+    }
+
+    mutating func applyRecordedUsage(reasoningTokens: Int64?, outputTokens: Int64?) {
+        if let reasoningTokens, reasoningTokens > 0 {
+            self.tokens = reasoningTokens
+            self.tokenSource = .recorded
+        }
+        if let outputTokens, outputTokens > 0 {
+            self.outputTokens = max(outputTokens, self.tokens ?? 0)
+        }
+    }
+
+    func merged(with other: TranscriptThinking) -> TranscriptThinking {
+        let combinedText: String
+        if text.isEmpty { combinedText = other.text }
+        else if other.text.isEmpty || text == other.text { combinedText = text }
+        else { combinedText = text + "\n\n" + other.text }
+
+        let recorded: Int64?
+        switch (tokenSource == .recorded ? tokens : nil, other.tokenSource == .recorded ? other.tokens : nil) {
+        case let (a?, b?): recorded = max(a, b)
+        case let (a?, nil): recorded = a
+        case let (nil, b?): recorded = b
+        case (nil, nil): recorded = nil
+        }
+
+        let combinedOutput: Int64?
+        switch (outputTokens, other.outputTokens) {
+        case let (a?, b?): combinedOutput = max(a, b)
+        case let (a?, nil): combinedOutput = a
+        case let (nil, b?): combinedOutput = b
+        case (nil, nil): combinedOutput = nil
+        }
+
+        let combinedDuration: Double?
+        switch (durationSeconds, other.durationSeconds) {
+        case let (a?, b?): combinedDuration = max(a, b)
+        case let (a?, nil): combinedDuration = a
+        case let (nil, b?): combinedDuration = b
+        case (nil, nil): combinedDuration = nil
+        }
+
+        return TranscriptThinking(
+            text: combinedText,
+            isEncrypted: isEncrypted || other.isEncrypted,
+            tokens: recorded,
+            tokenSource: recorded != nil ? .recorded : nil,
+            outputTokens: combinedOutput,
+            durationSeconds: combinedDuration
+        )
+    }
+
+    var exportText: String {
+        var header: String
+        if let tokens, tokens > 0 {
+            header = tokenSource == .estimated
+                ? L10n.text("Размышление: ≈ \(tokens) токенов")
+                : L10n.text("Размышление: \(tokens) токенов")
+        } else {
+            header = L10n.text("Размышление")
+        }
+        if let durationSeconds {
+            header += " · " + TranscriptTimingFormat.duration(durationSeconds)
+        }
+        if !text.isEmpty {
+            return header + "\n" + text
+        }
+        if isEncrypted {
+            return header + "\n" + L10n.text("Текст скрыт моделью · записаны метрики")
+        }
+        return header
+    }
+}
 
 /// Bound both characters and paragraphs in the timeline. Full text remains in
 /// the transcript and opens in the native, virtualized reader.
@@ -97,6 +324,8 @@ struct TranscriptEvent: Identifiable, Sendable {
     var output: String = ""
     var timestamp: Date?
     var model: String?
+    var effort: String?
+    var thinking: TranscriptThinking?
     var callID: String?
     var isError = false
     var hasResult = false
@@ -106,15 +335,18 @@ struct TranscriptEvent: Identifiable, Sendable {
     var isToolResultOnly = false
     var timing: TranscriptTiming?
     var service: TranscriptServiceEvent?
+    var toolIssue: TranscriptToolIssue?
     var isHiddenContext: Bool { kind == .context && service == nil }
     var origin: String? { records.compactMap(\.origin).first.map { ($0 as NSString).lastPathComponent } }
     var raw: String { records.map(\.text).joined(separator: "\n\n") }
 
     init(id: String, kind: TranscriptKind, title: String, text: String = "", input: String = "",
-         output: String = "", timestamp: Date? = nil, model: String? = nil, callID: String? = nil,
+         output: String = "", timestamp: Date? = nil, model: String? = nil, effort: String? = nil,
+         thinking: TranscriptThinking? = nil, toolIssue: TranscriptToolIssue? = nil, callID: String? = nil,
          isError: Bool = false, hasResult: Bool = false, raw: String = "") {
         self.id = id; self.kind = kind; self.title = title; self.text = text
-        self.input = input; self.output = output; self.timestamp = timestamp; self.model = model
+        self.input = input; self.output = output; self.timestamp = timestamp
+        self.model = model; self.effort = effort; self.thinking = thinking; self.toolIssue = toolIssue
         self.callID = callID; self.isError = isError; self.hasResult = hasResult
         if !raw.isEmpty { records = [TranscriptRecord(text: raw)] }
     }
@@ -137,9 +369,14 @@ struct TranscriptEvent: Identifiable, Sendable {
         return nil
     }
 
-    var searchableText: String { ([title, text, input, output, raw] + (service?.facts ?? [])).joined(separator: "\n") }
+    var searchableText: String {
+        ([title, text, input, output, model ?? "", effort ?? "", thinking?.text ?? "", toolIssue?.searchableText ?? "", raw] + (service?.facts ?? []))
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+    }
     func matches(_ query: String) -> Bool {
-        ([title, text, input, output] + (service?.facts ?? [])).contains { $0.localizedCaseInsensitiveContains(query) }
+        ([title, text, input, output, model ?? "", effort ?? "", thinking?.text ?? "", toolIssue?.searchableText ?? ""] + (service?.facts ?? []))
+            .contains { $0.localizedCaseInsensitiveContains(query) }
             || records.contains { $0.text.localizedCaseInsensitiveContains(query) }
     }
     var isMessage: Bool { kind == .user || kind == .assistant }
@@ -191,6 +428,13 @@ struct SessionTranscript: Sendable {
         return events.map { event in
             var parts = ["## \(event.title)"]
             if let date = event.timestamp { parts.append(date.ISO8601Format()) }
+            if let model = event.model, !model.isEmpty {
+                parts.append(event.effort.map { "\(model) · effort: \($0)" } ?? model)
+            } else if let effort = event.effort, !effort.isEmpty {
+                parts.append("effort: \(effort)")
+            }
+            if let thinking = event.thinking { parts.append(thinking.exportText) }
+            if let issue = event.toolIssue { parts.append("\(issue.kind.title): \(issue.reason)") }
             if let timing = event.timing { parts.append(timing.exportText) }
             if let service = event.service, !service.facts.isEmpty { parts.append(service.facts.joined(separator: " · ")) }
             if !event.text.isEmpty { parts.append(event.text) }
@@ -425,11 +669,18 @@ enum TranscriptJSON {
 struct TranscriptDecoder {
     private(set) var events: [TranscriptEvent] = []
     private struct ToolKey: Hashable { var origin: String?; var id: String }
+    private struct CodexContext { var model: String?; var effort: String? }
     private var pendingTools: [ToolKey: Int] = [:]
     private var ambiguousTools: Set<ToolKey> = []
     private var antigravityPendingTools: [String] = []
     private var codexFallbacks: [(String, TranscriptEvent)] = []
     private var codexMessages: [String: [Int]] = [:]
+    private var codexReasoningFallbacks: [(String, TranscriptEvent)] = []
+    private var codexReasonings: [String: [Int]] = [:]
+    private var codexActive = CodexContext()
+    private var codexTurns: [String: CodexContext] = [:]
+    private var codexActiveTurnID: String?
+    private var claudeThinkingByResponse: [String: Int] = [:]
     private var serial = 0
     private var recordSequence = 0
     var source: String
@@ -450,18 +701,55 @@ struct TranscriptDecoder {
             events.append(event)
             return
         }
-        if record["role"] != nil { decodeMessage(record, raw: raw, timestamp: timestamp); return }
+        if record["role"] != nil { decodeMessage(record, outer: record, raw: raw, timestamp: timestamp); return }
         if source == "codex" {
             let payload = TranscriptJSON.object(record["payload"])
+            let eventType = type == "event_msg" ? payload["type"] as? String : nil
+            updateCodexContext(type: type, eventType: eventType, payload: payload)
+            let ctx = codexContext(for: payload)
             if type == "response_item" {
-                decodeMessage(payload, raw: raw, timestamp: timestamp)
+                if payload["type"] as? String == "reasoning" {
+                    let summary = Self.codexReasoningText(payload)
+                    let encrypted = (payload["encrypted_content"] as? String)?.isEmpty == false
+                    if !summary.isEmpty {
+                        var event = make(.thinking, raw: raw, timestamp: timestamp)
+                        event.model = ctx.model
+                        event.effort = ctx.effort
+                        event.thinking = TranscriptThinking(text: summary, isEncrypted: encrypted)
+                        codexReasonings[summary, default: []].append(events.count)
+                        events.append(event)
+                    } else {
+                        addContext(L10n.text("Служебное событие"), raw: raw, timestamp: timestamp)
+                    }
+                    return
+                }
+                decodeMessage(payload, outer: record, raw: raw, timestamp: timestamp,
+                              defaultModel: ctx.model, defaultEffort: ctx.effort)
                 return
             }
-            if type == "event_msg", let eventType = payload["type"] as? String,
-               ["user_message", "agent_message"].contains(eventType) {
+            if type == "event_msg", eventType == "agent_reasoning" {
+                let text = (payload["text"] as? String ?? TranscriptJSON.content(payload["message"]))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    var event = make(.thinking, raw: raw, timestamp: timestamp)
+                    event.model = ctx.model
+                    event.effort = ctx.effort
+                    event.thinking = TranscriptThinking(text: text)
+                    codexReasoningFallbacks.append((text, event))
+                } else {
+                    addContext(L10n.text("Служебное событие"), raw: raw, timestamp: timestamp)
+                }
+                return
+            }
+            if type == "event_msg", let eventType, ["user_message", "agent_message"].contains(eventType) {
                 let kind: TranscriptKind = eventType == "user_message" ? .user : .assistant
                 let text = TranscriptJSON.content(payload["message"])
-                codexFallbacks.append((kind.rawValue + text, make(kind, text: text, raw: raw, timestamp: timestamp)))
+                var fallback = make(kind, text: text, raw: raw, timestamp: timestamp)
+                if kind == .assistant {
+                    fallback.model = ctx.model
+                    fallback.effort = ctx.effort
+                }
+                codexFallbacks.append((kind.rawValue + text, fallback))
                 return
             }
             // The readable instructions are useful for debugging, but stay folded.
@@ -473,7 +761,7 @@ struct TranscriptDecoder {
             if type == "user.message" || type == "assistant.message" {
                 var message = data
                 message["role"] = type == "user.message" ? "user" : "assistant"
-                decodeMessage(message, raw: raw, timestamp: timestamp)
+                decodeMessage(message, outer: record, raw: raw, timestamp: timestamp)
             } else if type == "tool.execution_start" {
                 tool(name: data["toolName"] as? String, callID: data["toolCallId"] as? String,
                      input: data["arguments"], raw: raw, timestamp: timestamp)
@@ -502,7 +790,7 @@ struct TranscriptDecoder {
                      input: function["arguments"], raw: raw, timestamp: timestamp)
             case "ToolResult":
                 result(callID: payload["tool_call_id"] as? String, value: payload["return_value"], failed: false, raw: raw, timestamp: timestamp)
-            default: decodeMessage(message.isEmpty ? record : message, raw: raw, timestamp: timestamp)
+            default: decodeMessage(message.isEmpty ? record : message, outer: record, raw: raw, timestamp: timestamp)
             }
             return
         }
@@ -529,7 +817,7 @@ struct TranscriptDecoder {
                        failed: message["status"] as? String == "failed", raw: raw, timestamp: timestamp)
                 return
             }
-            decodeMessage(message, raw: raw, timestamp: timestamp)
+            decodeMessage(message, outer: record, raw: raw, timestamp: timestamp)
             return
         }
         if source == "antigravity",
@@ -550,22 +838,42 @@ struct TranscriptDecoder {
                 }
             case "PLANNER_RESPONSE":
                 antigravityPendingTools.removeAll()
-                let thinking = (record["thinking"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let thinkingText = (record["thinking"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let content = TranscriptJSON.content(record["content"])
+                let hasContent = !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 let toolCalls = record["tool_calls"] as? [[String: Any]] ?? []
                 let errorText = (record["error"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !thinking.isEmpty {
-                    addContext(L10n.text("Дополнительный контекст"), raw: raw, timestamp: timestamp)
-                }
-                if !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let model = Self.cleanModel(record["model"] as? String)
+                let effort = TranscriptEffort.extract(from: record, outer: record, model: model)
+                let outputTokens = Self.int64(record["output_tokens"])
+                let recordedThinkingTokens = Self.int64(record["thinking_tokens"] ?? record["reasoning_tokens"])
+                let duration = Self.durationSeconds(ms: record["thinking_duration_ms"] ?? record["thinkingDurationMs"])
+                let thinkingCandidate = TranscriptThinking(
+                    text: thinkingText,
+                    tokens: recordedThinkingTokens,
+                    tokenSource: recordedThinkingTokens != nil ? .recorded : nil,
+                    outputTokens: outputTokens,
+                    durationSeconds: duration
+                )
+                let thinking = thinkingCandidate.isMeaningful ? thinkingCandidate : nil
+                if hasContent {
                     var event = make(.assistant, text: content, raw: raw, timestamp: timestamp)
-                    event.model = record["model"] as? String
+                    event.model = model
+                    event.effort = effort
+                    event.thinking = thinking
+                    events.append(event)
+                } else if let thinking {
+                    var event = make(.thinking, raw: raw, timestamp: timestamp)
+                    event.model = model
+                    event.effort = effort
+                    event.thinking = thinking
                     events.append(event)
                 }
                 for call in toolCalls {
                     let callID = "ag-tool-\(serial + 1)"
                     antigravityPendingTools.append(callID)
-                    tool(name: call["name"] as? String, callID: callID, input: call["args"], raw: raw, timestamp: timestamp)
+                    tool(name: call["name"] as? String, callID: callID, input: call["args"],
+                         model: model, effort: effort, raw: raw, timestamp: timestamp)
                 }
                 if !errorText.isEmpty {
                     var event = make(.context, text: errorText, raw: raw, timestamp: timestamp)
@@ -573,7 +881,7 @@ struct TranscriptDecoder {
                     event.isError = true
                     events.append(event)
                 }
-                if thinking.isEmpty && content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && toolCalls.isEmpty && errorText.isEmpty {
+                if thinking == nil && !hasContent && toolCalls.isEmpty && errorText.isEmpty {
                     addContext(L10n.text("Служебное событие"), raw: raw, timestamp: timestamp)
                 }
             case "GENERIC":
@@ -595,13 +903,24 @@ struct TranscriptDecoder {
             return
         }
         let nested = TranscriptJSON.object(record["message"])
-        decodeMessage(nested.isEmpty ? record : nested, raw: raw, timestamp: timestamp,
+        decodeMessage(nested.isEmpty ? record : nested, outer: record, raw: raw, timestamp: timestamp,
                       fallbackRole: record["role"] as? String ?? record["type"] as? String)
     }
 
     mutating func finish() -> [TranscriptEvent] {
         // Codex emits the same visible message in two event streams. Match by
         // occurrence count, not a global Set: repeated user prompts remain distinct.
+        var matchedReasoning: [String: Int] = [:]
+        for (key, event) in codexReasoningFallbacks {
+            let occurrence = matchedReasoning[key, default: 0]
+            if let indexes = codexReasonings[key], occurrence < indexes.count {
+                let index = indexes[occurrence]
+                matchedReasoning[key] = occurrence + 1
+                for record in event.records { events[index].attach(record) }
+            } else { events.append(event) }
+        }
+        codexReasoningFallbacks.removeAll()
+
         var matchedOccurrences: [String: Int] = [:]
         for (key, event) in codexFallbacks {
             let occurrence = matchedOccurrences[key, default: 0]
@@ -612,7 +931,8 @@ struct TranscriptDecoder {
             } else { events.append(event) }
         }
         codexFallbacks.removeAll()
-        return events.sorted { (Int($0.id) ?? 0) < (Int($1.id) ?? 0) }
+        let ordered = events.sorted { (Int($0.id) ?? 0) < (Int($1.id) ?? 0) }
+        return TranscriptToolDiagnostics.annotate(SessionTranscript(events: ordered)).events
     }
 
     private mutating func make(_ kind: TranscriptKind, text: String = "", raw: TranscriptRecord?, timestamp: Date?) -> TranscriptEvent {
@@ -621,6 +941,7 @@ struct TranscriptDecoder {
         switch kind {
         case .user: title = L10n.text("Вы")
         case .assistant: title = L10n.text("Ответ")
+        case .thinking: title = L10n.text("Размышление")
         case .tool: title = L10n.text("Действие")
         case .context: title = L10n.text("Контекст")
         }
@@ -629,14 +950,215 @@ struct TranscriptDecoder {
         return event
     }
 
-    private mutating func decodeMessage(_ message: [String: Any], raw: TranscriptRecord?, timestamp: Date?, fallbackRole: String? = nil) {
+    private mutating func updateCodexContext(type: String, eventType: String?, payload: [String: Any]) {
+        let turnID = payload["turn_id"] as? String
+        if let turnID, type == "turn_context" || eventType == "task_started" {
+            if codexTurns[turnID] == nil { codexTurns[turnID] = codexActive }
+            codexActiveTurnID = turnID
+        }
+        let targetTurn = turnID ?? codexActiveTurnID
+        if type == "turn_context" || eventType == "thread_settings_applied" {
+            let settings = TranscriptJSON.object(payload["thread_settings"])
+            var ctx = targetTurn.flatMap { codexTurns[$0] } ?? codexActive
+            if let model = Self.cleanModel((settings["model"] ?? payload["model"]) as? String) {
+                ctx.model = model
+            }
+            let rawEffort = (settings["effort"] ?? settings["reasoning_effort"]
+                ?? payload["effort"] ?? payload["reasoning_effort"]
+                ?? TranscriptJSON.object(payload["reasoning"])["effort"]) as? String
+            if let effort = TranscriptEffort.normalize(rawEffort) ?? TranscriptEffort.fromModel(ctx.model) {
+                ctx.effort = effort
+            }
+            if let targetTurn { codexTurns[targetTurn] = ctx }
+            if targetTurn == codexActiveTurnID { codexActive = ctx }
+        }
+        if ["task_complete", "turn_aborted"].contains(eventType ?? ""),
+           (turnID ?? codexActiveTurnID) == codexActiveTurnID {
+            codexActiveTurnID = nil
+        }
+    }
+
+    private func codexContext(for payload: [String: Any]) -> CodexContext {
+        if let turnID = payload["turn_id"] as? String {
+            return codexTurns[turnID] ?? CodexContext()
+        }
+        if let activeID = codexActiveTurnID, let ctx = codexTurns[activeID] {
+            return ctx
+        }
+        return codexActive
+    }
+
+    private static func codexReasoningText(_ payload: [String: Any]) -> String {
+        var parts: [String] = []
+        if let summary = payload["summary"] as? [[String: Any]] {
+            for item in summary {
+                if let text = (item["text"] ?? item["summary_text"]) as? String {
+                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { parts.append(trimmed) }
+                }
+            }
+        } else if let text = payload["summary"] as? String {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { parts.append(trimmed) }
+        }
+        if parts.isEmpty, let content = payload["content"] as? [[String: Any]] {
+            for item in content {
+                if let text = (item["text"] ?? item["reasoning"]) as? String {
+                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { parts.append(trimmed) }
+                }
+            }
+        }
+        return parts.joined(separator: "\n\n")
+    }
+
+    private static func cleanModel(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty, trimmed != "<synthetic>" else { return nil }
+        return trimmed
+    }
+
+    private static func int64(_ raw: Any?) -> Int64? {
+        guard let raw else { return nil }
+        return TranscriptUsageParser.number(raw)
+    }
+
+    private static func durationSeconds(ms raw: Any?) -> Double? {
+        guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              number.doubleValue.isFinite, number.doubleValue > 0, number.doubleValue <= 1_000_000_000_000 else { return nil }
+        return number.doubleValue / 1000.0
+    }
+
+    private static func extractInlineThinking(
+        blocks: [[String: Any]],
+        message: [String: Any],
+        outer: [String: Any]
+    ) -> (thinking: TranscriptThinking?, sawThinkingBlock: Bool) {
+        var textParts: [String] = []
+        var encrypted = false
+        var sawBlock = false
+        for block in blocks {
+            let blockType = block["type"] as? String ?? ""
+            guard ["thinking", "reasoning", "redacted_thinking"].contains(blockType) else { continue }
+            sawBlock = true
+            if blockType == "redacted_thinking" {
+                encrypted = true
+                continue
+            }
+            if let text = (block["thinking"] ?? block["reasoning"] ?? block["text"]) as? String {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    textParts.append(trimmed)
+                } else if block["signature"] != nil || block["encrypted_content"] != nil || block["data"] != nil {
+                    encrypted = true
+                }
+            } else if let summary = block["summary"] as? [[String: Any]] {
+                let joined = summary.compactMap { ($0["text"] ?? $0["summary_text"]) as? String }
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "\n\n")
+                if !joined.isEmpty { textParts.append(joined) }
+                if block["encrypted_content"] != nil { encrypted = true }
+            } else if block["signature"] != nil || block["encrypted_content"] != nil {
+                encrypted = true
+            }
+        }
+        if textParts.isEmpty {
+            for candidate in [message["reasoning_content"], message["reasoning"], outer["reasoning_content"]] {
+                if let text = candidate as? String {
+                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { textParts.append(trimmed); break }
+                }
+            }
+        }
+        if textParts.isEmpty {
+            let thoughtsVal = message["thoughts"] ?? outer["thoughts"]
+            if let text = thoughtsVal as? String {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { textParts.append(trimmed) }
+            } else if let items = thoughtsVal as? [[String: Any]] {
+                let formatted = items.compactMap { item -> String? in
+                    let subject = (item["subject"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let desc = ((item["description"] ?? item["text"]) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    switch (subject?.isEmpty == false ? subject : nil, desc?.isEmpty == false ? desc : nil) {
+                    case let (s?, d?): return "\(s): \(d)"
+                    case let (s?, nil): return s
+                    case let (nil, d?): return d
+                    case (nil, nil): return nil
+                    }
+                }
+                if !formatted.isEmpty { textParts.append(formatted.joined(separator: "\n\n")) }
+            }
+        }
+
+        let usage = TranscriptJSON.object(message["usage"])
+        let outDetails = TranscriptJSON.object(usage["output_tokens_details"])
+        let compDetails = TranscriptJSON.object(usage["completion_tokens_details"])
+        let outerTokens = TranscriptJSON.object(outer["tokens"])
+        let thinkingTokenCandidates: [Any?] = [
+            outDetails["thinking_tokens"],
+            compDetails["reasoning_tokens"],
+            usage["thinking_tokens"],
+            usage["reasoning_tokens"],
+            outerTokens["thoughts"],
+            outerTokens["reasoning"],
+            outerTokens["thoughts_tokens"],
+            outerTokens["reasoning_tokens"]
+        ]
+        let recordedTokens = thinkingTokenCandidates.compactMap { int64($0) }.first
+        let outputTokenCandidates: [Any?] = [
+            usage["output_tokens"],
+            usage["completion_tokens"],
+            outerTokens["output"],
+            outerTokens["candidates"]
+        ]
+        let outputTokens = outputTokenCandidates.compactMap { int64($0) }.first
+        let duration = durationSeconds(ms: outer["thinkingDurationMs"] ?? message["thinkingDurationMs"])
+        let combined = textParts.joined(separator: "\n\n")
+        if combined.isEmpty && !encrypted && (recordedTokens ?? 0) <= 0 && duration == nil {
+            return (nil, sawBlock)
+        }
+        let candidate = TranscriptThinking(
+            text: combined,
+            isEncrypted: encrypted || (combined.isEmpty && (recordedTokens ?? 0) > 0),
+            tokens: (recordedTokens ?? 0) > 0 ? recordedTokens : nil,
+            tokenSource: (recordedTokens ?? 0) > 0 ? .recorded : nil,
+            outputTokens: outputTokens,
+            durationSeconds: duration
+        )
+        return (candidate.isMeaningful ? candidate : nil, sawBlock)
+    }
+
+    private func claudeResponseKey(outer: [String: Any], message: [String: Any]) -> String? {
+        guard source == "claude" else { return nil }
+        let req = outer["requestId"] as? String ?? ""
+        let msg = message["id"] as? String ?? ""
+        guard !req.isEmpty || !msg.isEmpty else { return nil }
+        return "\(origin ?? "")|\(req)|\(msg)"
+    }
+
+    private mutating func decodeMessage(
+        _ message: [String: Any],
+        outer: [String: Any] = [:],
+        raw: TranscriptRecord?,
+        timestamp: Date?,
+        fallbackRole: String? = nil,
+        defaultModel: String? = nil,
+        defaultEffort: String? = nil
+    ) {
         let type = message["type"] as? String ?? ""
         let role = message["role"] as? String ?? fallbackRole ?? type
         let timestamp = timestamp ?? TranscriptJSON.date(message["timestamp"] ?? TranscriptJSON.object(message["time"])["created"])
-        let model = message["model"] as? String ?? message["modelID"] as? String
+        let model = Self.cleanModel(
+            message["model"] as? String
+                ?? message["modelID"] as? String
+                ?? outer["model"] as? String
+                ?? outer["requestedModel"] as? String
+        ) ?? defaultModel
+        let effort = TranscriptEffort.extract(from: message, outer: outer, model: model) ?? defaultEffort
         if ["function_call", "custom_tool_call"].contains(type) {
             tool(name: message["name"] as? String, callID: message["call_id"] as? String,
-                 input: message["arguments"] ?? message["input"], raw: raw, timestamp: timestamp)
+                 input: message["arguments"] ?? message["input"], model: model, effort: effort, raw: raw, timestamp: timestamp)
             return
         }
         if ["function_call_output", "custom_tool_call_output"].contains(type) {
@@ -667,7 +1189,9 @@ struct TranscriptDecoder {
         var pending: [[String: Any]] = []
         for block in blocks {
             let blockType = block["type"] as? String ?? "text"
-            if ["tool_use", "tool_call", "toolCall", "tool_result", "tool", "thinking", "reasoning", "redacted_thinking"].contains(blockType)
+            if ["thinking", "reasoning", "redacted_thinking"].contains(blockType) {
+                continue
+            } else if ["tool_use", "tool_call", "toolCall", "tool_result", "tool"].contains(blockType)
                 || block["functionCall"] != nil || block["functionResponse"] != nil {
                 pending.append(block)
             } else if ["text", "input_text", "output_text"].contains(blockType), let text = block["text"] as? String {
@@ -680,23 +1204,85 @@ struct TranscriptDecoder {
                 body += (body.isEmpty ? "" : "\n\n") + L10n.text("[\(description) — данные в исходной записи]")
             }
         }
+
+        let inlineThinking = kind == .assistant
+            ? Self.extractInlineThinking(blocks: blocks, message: message, outer: outer)
+            : (thinking: nil, sawThinkingBlock: false)
+        let responseKey = kind == .assistant ? claudeResponseKey(outer: outer, message: message) : nil
+
         if !body.isEmpty {
             let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
             let isEnvironment = source == "codex" && kind == .user &&
                 trimmed.hasPrefix("<environment_context>") && trimmed.hasSuffix("</environment_context>")
-            var event = make(isEnvironment ? .context : kind, text: body, raw: raw, timestamp: timestamp)
-            event.model = model
-            if isEnvironment { event.title = L10n.text("Окружение сессии") }
-            if kind == .context { event.title = ["system", "developer"].contains(role) ? L10n.text("Инструкции и контекст") : L10n.text("Служебная запись") }
-            // Match the wire text, independent of translated attachment labels.
-            if source == "codex", kind != .context { codexMessages[kind.rawValue + messageText, default: []].append(events.count) }
-            events.append(event)
+            let targetKind = isEnvironment ? .context : kind
+
+            if targetKind == .assistant,
+               let responseKey,
+               let idx = claudeThinkingByResponse[responseKey],
+               idx == events.count - 1,
+               events[idx].kind == .thinking {
+                events[idx].kind = .assistant
+                events[idx].title = L10n.text("Ответ")
+                events[idx].text = body
+                events[idx].model = model ?? events[idx].model
+                events[idx].effort = effort ?? events[idx].effort
+                if let newThinking = inlineThinking.thinking {
+                    events[idx].thinking = events[idx].thinking?.merged(with: newThinking) ?? newThinking
+                }
+                events[idx].attach(raw)
+                claudeThinkingByResponse.removeValue(forKey: responseKey)
+            } else if targetKind == .assistant,
+                      source == "codex",
+                      let idx = events.indices.last,
+                      events[idx].kind == .thinking,
+                      events[idx].origin == raw?.origin.map({ ($0 as NSString).lastPathComponent }) {
+                events[idx].kind = .assistant
+                events[idx].title = L10n.text("Ответ")
+                events[idx].text = body
+                events[idx].model = model ?? events[idx].model
+                events[idx].effort = effort ?? events[idx].effort
+                if let newThinking = inlineThinking.thinking {
+                    events[idx].thinking = events[idx].thinking?.merged(with: newThinking) ?? newThinking
+                }
+                events[idx].attach(raw)
+                codexMessages[TranscriptKind.assistant.rawValue + messageText, default: []].append(idx)
+            } else {
+                var event = make(targetKind, text: body, raw: raw, timestamp: timestamp)
+                if targetKind == .assistant {
+                    event.model = model
+                    event.effort = effort
+                    event.thinking = inlineThinking.thinking
+                }
+                if isEnvironment { event.title = L10n.text("Окружение сессии") }
+                if kind == .context { event.title = ["system", "developer"].contains(role) ? L10n.text("Инструкции и контекст") : L10n.text("Служебная запись") }
+                // Match the wire text, independent of translated attachment labels.
+                if source == "codex", kind != .context { codexMessages[kind.rawValue + messageText, default: []].append(events.count) }
+                events.append(event)
+            }
+        } else if let thinking = inlineThinking.thinking {
+            if let responseKey,
+               let idx = claudeThinkingByResponse[responseKey],
+               idx == events.count - 1,
+               events[idx].kind == .thinking {
+                events[idx].thinking = events[idx].thinking?.merged(with: thinking) ?? thinking
+                events[idx].model = model ?? events[idx].model
+                events[idx].effort = effort ?? events[idx].effort
+                events[idx].attach(raw)
+            } else {
+                var event = make(.thinking, raw: raw, timestamp: timestamp)
+                event.model = model
+                event.effort = effort
+                event.thinking = thinking
+                if let responseKey { claudeThinkingByResponse[responseKey] = events.count }
+                events.append(event)
+            }
+        } else if inlineThinking.sawThinkingBlock {
+            addContext(L10n.text("Дополнительный контекст"), raw: raw, timestamp: timestamp)
         }
+
         for block in pending {
             let blockType = block["type"] as? String ?? ""
-            if ["thinking", "reasoning", "redacted_thinking"].contains(blockType) {
-                addContext(L10n.text("Дополнительный контекст"), raw: raw, timestamp: timestamp)
-            } else if blockType == "tool_result" || block["functionResponse"] != nil {
+            if blockType == "tool_result" || block["functionResponse"] != nil {
                 let response = TranscriptJSON.object(block["functionResponse"])
                 result(callID: block["tool_use_id"] as? String ?? response["id"] as? String,
                        value: block["content"] ?? response["response"], failed: block["is_error"] as? Bool == true,
@@ -706,7 +1292,8 @@ struct TranscriptDecoder {
                 let state = TranscriptJSON.object(block["state"])
                 let callID = block["id"] as? String ?? block["callID"] as? String ?? function["id"] as? String ?? "inline-\(serial)"
                 tool(name: block["name"] as? String ?? block["tool"] as? String ?? function["name"] as? String,
-                     callID: callID, input: block["input"] ?? block["arguments"] ?? state["input"] ?? function["args"], raw: raw, timestamp: timestamp)
+                     callID: callID, input: block["input"] ?? block["arguments"] ?? state["input"] ?? function["args"],
+                     model: model, effort: effort, raw: raw, timestamp: timestamp)
                 if let output = state["output"] ?? state["error"] {
                     result(callID: callID, value: output, failed: state["status"] as? String == "error", raw: nil, timestamp: timestamp)
                 }
@@ -717,17 +1304,22 @@ struct TranscriptDecoder {
             let function = TranscriptJSON.object(call["function"])
             let id = call["id"] as? String ?? "inline-\(serial)"
             tool(name: call["name"] as? String ?? function["name"] as? String, callID: id,
-                 input: call["args"] ?? call["arguments"] ?? function["arguments"], raw: raw, timestamp: timestamp)
+                 input: call["args"] ?? call["arguments"] ?? function["arguments"],
+                 model: model, effort: effort, raw: raw, timestamp: timestamp)
             if let output = call["result"] {
                 result(callID: id, value: output, failed: call["status"] as? String == "error", raw: nil, timestamp: timestamp)
             }
         }
-        if body.isEmpty && pending.isEmpty && toolCalls.isEmpty { addContext(L10n.text("Служебное событие"), raw: raw, timestamp: timestamp) }
+        if body.isEmpty && inlineThinking.thinking == nil && !inlineThinking.sawThinkingBlock && pending.isEmpty && toolCalls.isEmpty {
+            addContext(L10n.text("Служебное событие"), raw: raw, timestamp: timestamp)
+        }
     }
 
-    private mutating func tool(name: String?, callID: String?, input: Any?, raw: TranscriptRecord?, timestamp: Date?) {
+    private mutating func tool(name: String?, callID: String?, input: Any?, model: String? = nil, effort: String? = nil, raw: TranscriptRecord?, timestamp: Date?) {
         var event = make(.tool, raw: raw, timestamp: timestamp)
         event.title = name ?? L10n.text("Вызов инструмента")
+        event.model = model
+        event.effort = effort
         event.callID = callID
         event.input = TranscriptJSON.render(input)
         event.timing = .init(kind: .tool, start: timestamp, status: .incomplete)

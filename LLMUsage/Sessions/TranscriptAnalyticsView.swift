@@ -99,6 +99,14 @@ struct TranscriptUserUsageDetails: View {
             VStack(alignment: .leading, spacing: 14) {
                 Text(title).font(.system(size: 12, weight: .semibold))
                 TokenUsageDetails(usage: requests.reduce(.zero) { $0 + $1.usage })
+                let totalReasoning = requests.reduce(Int64(0)) { $0 + $1.reasoning }
+                if totalReasoning > 0 {
+                    HStack {
+                        Label(L10n.text("Размышления (thinking)"), systemImage: "brain")
+                        Spacer()
+                        Text(UsageFormat.exact(totalReasoning)).monospacedDigit()
+                    }.font(.system(size: 10)).foregroundStyle(.secondary)
+                }
                 HStack {
                     Text(L10n.text("Обращений: \(requests.count)")).foregroundStyle(.secondary)
                     Spacer()
@@ -115,6 +123,15 @@ struct TranscriptUserUsageDetails: View {
                                     .font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
                                 Text(request.model.isEmpty ? L10n.text("Модель неизвестна") : request.model)
                                     .font(.system(size: 11)).lineLimit(1).truncationMode(.middle).help(request.model)
+                                if let effort = request.effort ?? TranscriptEffort.fromModel(request.model) {
+                                    TranscriptEffortBadge(effort: effort)
+                                }
+                                if request.reasoning > 0 {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "brain").font(.system(size: 8.5))
+                                        Text(UsageFormat.tokens(request.reasoning))
+                                    }.font(.system(size: 10)).monospacedDigit().foregroundStyle(.secondary)
+                                }
                                 Spacer(minLength: 0)
                                 if !policy.includes(request.modelForAccounting) {
                                     Image(systemName: "minus.circle").foregroundStyle(.secondary).help(L10n.text("Не учитывается в итогах"))
@@ -183,7 +200,14 @@ struct TranscriptRequestDetails: View {
     var policy: ModelExclusionPolicy
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(request.model.isEmpty ? L10n.text("Модель неизвестна") : request.model).font(.system(size: 12, weight: .semibold)).textSelection(.enabled)
+            HStack(spacing: 8) {
+                Text(request.model.isEmpty ? L10n.text("Модель неизвестна") : request.model)
+                    .font(.system(size: 12, weight: .semibold))
+                    .textSelection(.enabled)
+                if let effort = request.effort ?? TranscriptEffort.fromModel(request.model) {
+                    TranscriptEffortBadge(effort: effort)
+                }
+            }
             TokenUsageDetails(usage: request.usage)
             if request.reasoning > 0 {
                 HStack {
@@ -226,7 +250,17 @@ struct TranscriptMetricsView: View {
                     }.buttonStyle(.plain).accessibilityLabel(L10n.text("Состав токенов"))
                         .help(L10n.text("Состав токенов"))
                         .popover(isPresented: $tokenDetails) {
-                            TokenUsageDetails(usage: summary.reported).padding(18).frame(width: 300)
+                            VStack(alignment: .leading, spacing: 10) {
+                                TokenUsageDetails(usage: summary.reported)
+                                if summary.totalReasoningTokens > 0 {
+                                    Divider()
+                                    HStack {
+                                        Label(L10n.text("Размышления (thinking)"), systemImage: "brain")
+                                        Spacer()
+                                        Text(UsageFormat.exact(summary.totalReasoningTokens)).monospacedDigit()
+                                    }.font(.system(size: 11)).foregroundStyle(.secondary)
+                                }
+                            }.padding(18).frame(width: 300)
                         }
                     TranscriptTokenLegend(usage: summary.reported)
                 }
@@ -247,6 +281,10 @@ struct TranscriptMetricsView: View {
             Text(L10n.text("\(UsageFormat.tokens(summary.reported.total)) токенов"))
             Text("·")
             Text(L10n.text("Обращений: \(summary.requests.filter { !$0.isSupplemental }.count)"))
+            if summary.totalReasoningTokens > 0 {
+                Text("·")
+                Text(L10n.text("Размышления: \(UsageFormat.tokens(summary.totalReasoningTokens))"))
+            }
             if summary.requests.contains(where: \.isSupplemental) { Text(L10n.text("+ служебные расходы")) }
             }
         }.foregroundStyle(.secondary)
@@ -290,6 +328,8 @@ struct TranscriptAnalysisView: View {
     var policy: ModelExclusionPolicy
     var jump: (String) -> Void
     @State private var selected: String?
+    @State private var toolsMode: TranscriptToolDiagnosticsMode = .all
+    @State private var selectedIssueKind: TranscriptToolIssue.Kind? = nil
     private var events: [String: TranscriptEvent] { Dictionary(uniqueKeysWithValues: transcript.events.map { ($0.id, $0) }) }
 
     var body: some View {
@@ -299,6 +339,7 @@ struct TranscriptAnalysisView: View {
                     let lookup = events
                     let requests = summary.expensiveRequests.filter { request in
                         query.isEmpty || request.model.localizedCaseInsensitiveContains(query)
+                            || (request.effort?.localizedCaseInsensitiveContains(query) == true)
                             || request.eventIDs.contains { lookup[$0]?.matches(query) == true }
                     }
                     if requests.isEmpty { empty }
@@ -306,7 +347,18 @@ struct TranscriptAnalysisView: View {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(alignment: .top, spacing: 12) {
                                 VStack(alignment: .leading, spacing: 5) {
-                                    Text(request.model.isEmpty ? L10n.text("Модель неизвестна") : request.model).fontWeight(.medium)
+                                    HStack(spacing: 8) {
+                                        Text(request.model.isEmpty ? L10n.text("Модель неизвестна") : request.model).fontWeight(.medium)
+                                        if let effort = request.effort ?? TranscriptEffort.fromModel(request.model) {
+                                            TranscriptEffortBadge(effort: effort)
+                                        }
+                                        if request.reasoning > 0 {
+                                            HStack(spacing: 4) {
+                                                Image(systemName: "brain").font(.system(size: 10))
+                                                Text(L10n.text("\(UsageFormat.tokens(request.reasoning)) ток."))
+                                            }.font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+                                        }
+                                    }
                                     if request.isSupplemental { Text(L10n.text("Служебные расходы сессии")).foregroundStyle(.secondary) }
                                     if let event = request.eventIDs.compactMap({ lookup[$0] }).first {
                                         Text(event.text.isEmpty ? event.title : event.text).lineLimit(2).foregroundStyle(.secondary)
@@ -332,49 +384,97 @@ struct TranscriptAnalysisView: View {
                     }
                 } else {
                     Text(L10n.text("Связанные обращения, не отдельная цена инструмента")).font(.system(size: 11)).foregroundStyle(.secondary).padding(.bottom, 12)
-                    let tools = summary.tools.filter { query.isEmpty || $0.id.localizedCaseInsensitiveContains(query) }
-                    if tools.isEmpty { empty }
-                    ForEach(tools) { tool in
-                        VStack(alignment: .leading, spacing: 10) {
-                        HStack(alignment: .top, spacing: 16) {
-                            Text(tool.id).fontWeight(.medium).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                            Text(L10n.text("Вызовов: \(tool.count)")).monospacedDigit()
-                            if tool.eventIDs.count == 1, let id = tool.eventIDs.first {
-                                Button { jump(id) } label: {
-                                    Image(systemName: "arrow.up.forward").frame(width: 28, height: 28).contentShape(Rectangle())
-                                }.buttonStyle(.borderless).help(L10n.text("Перейти к вызову"))
-                                    .accessibilityLabel(L10n.text("Перейти к вызову") + ": " + tool.id)
-                            } else {
-                                Menu {
-                                    ForEach(Array(tool.eventIDs.enumerated()), id: \.element) { index, id in
-                                        Button(L10n.text("Вызов \(index + 1)")) { jump(id) }
-                                    }
-                                } label: { Image(systemName: "arrow.up.forward").frame(width: 28, height: 28) }
-                                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                                    .help(L10n.text("Перейти к вызову"))
-                                    .accessibilityLabel(L10n.text("Перейти к вызову") + ": " + tool.id)
-                            }
+                    TranscriptToolWasteOverviewCard(
+                        waste: summary.toolWaste,
+                        mode: $toolsMode,
+                        selectedKind: $selectedIssueKind
+                    )
+                    if toolsMode == .issues && summary.toolWaste.flaggedCount > 0 {
+                        let flagged = summary.toolWaste.flaggedCalls.filter { call in
+                            if let selectedIssueKind, call.issue.kind != selectedIssueKind { return false }
+                            guard !query.isEmpty else { return true }
+                            return [
+                                call.toolName,
+                                call.summary ?? "",
+                                call.issue.searchableText,
+                                call.model ?? "",
+                                call.effort ?? ""
+                            ].contains { !$0.isEmpty && $0.localizedCaseInsensitiveContains(query) }
                         }
-                        if !tool.requestIDs.isEmpty {
-                            Button { selected = "tool-" + tool.id } label: {
-                                TranscriptTokenLine(usage: tool.usage).padding(.vertical, 4).contentShape(Rectangle())
-                            }.buttonStyle(.plain)
-                                .accessibilityLabel(L10n.text("Состав расхода обращения") + ": " + tool.id)
-                                .popover(isPresented: Binding(get: { selected == "tool-" + tool.id }, set: { if !$0 { selected = nil } })) {
-                                    TranscriptUserUsageDetails(requests: summary.requests.filter { tool.requestIDs.contains($0.id) },
-                                        policy: policy, title: tool.id,
-                                        explanation: L10n.text("Связанные обращения, не отдельная цена инструмента")) { id in
-                                            selected = nil
-                                            jump(id)
+                        if flagged.isEmpty { empty }
+                        else { TranscriptFlaggedToolListView(calls: flagged, jump: jump) }
+                    } else {
+                        let flaggedEventIDs = Set(summary.toolWaste.flaggedCalls.map(\.id))
+                        let tools = summary.tools.filter { query.isEmpty || $0.id.localizedCaseInsensitiveContains(query) }
+                        if tools.isEmpty { empty }
+                        ForEach(tools) { tool in
+                            let issueCount = tool.eventIDs.filter { flaggedEventIDs.contains($0) }.count
+                            VStack(alignment: .leading, spacing: 10) {
+                            HStack(alignment: .top, spacing: 12) {
+                                Text(tool.id).fontWeight(.medium).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                                if issueCount > 0 {
+                                    Button {
+                                        selectedIssueKind = nil
+                                        toolsMode = .issues
+                                    } label: {
+                                        HStack(spacing: 3.5) {
+                                            Image(systemName: "exclamationmark.triangle")
+                                                .font(.system(size: 9, weight: .semibold))
+                                            Text(L10n.text("Проблемных: \(issueCount)"))
+                                                .font(.system(size: 10, weight: .medium))
+                                                .monospacedDigit()
                                         }
+                                        .foregroundStyle(TranscriptToolIssueStyle.tint(for: .contextBloat))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(TranscriptToolIssueStyle.tint(for: .contextBloat).opacity(0.11), in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .fixedSize()
                                 }
+                                Text(L10n.text("Вызовов: \(tool.count)")).monospacedDigit().fixedSize()
+                                if tool.eventIDs.count == 1, let id = tool.eventIDs.first {
+                                    Button { jump(id) } label: {
+                                        Image(systemName: "arrow.up.forward").frame(width: 28, height: 28).contentShape(Rectangle())
+                                    }.buttonStyle(.borderless).help(L10n.text("Перейти к вызову"))
+                                        .accessibilityLabel(L10n.text("Перейти к вызову") + ": " + tool.id)
+                                } else {
+                                    Menu {
+                                        ForEach(Array(tool.eventIDs.enumerated()), id: \.element) { index, id in
+                                            Button(L10n.text("Вызов \(index + 1)")) { jump(id) }
+                                        }
+                                    } label: { Image(systemName: "arrow.up.forward").frame(width: 28, height: 28) }
+                                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                                        .help(L10n.text("Перейти к вызову"))
+                                        .accessibilityLabel(L10n.text("Перейти к вызову") + ": " + tool.id)
+                                }
+                            }
+                            if !tool.requestIDs.isEmpty {
+                                Button { selected = "tool-" + tool.id } label: {
+                                    TranscriptTokenLine(usage: tool.usage).padding(.vertical, 4).contentShape(Rectangle())
+                                }.buttonStyle(.plain)
+                                    .accessibilityLabel(L10n.text("Состав расхода обращения") + ": " + tool.id)
+                                    .popover(isPresented: Binding(get: { selected == "tool-" + tool.id }, set: { if !$0 { selected = nil } })) {
+                                        TranscriptUserUsageDetails(requests: summary.requests.filter { tool.requestIDs.contains($0.id) },
+                                            policy: policy, title: tool.id,
+                                            explanation: L10n.text("Связанные обращения, не отдельная цена инструмента")) { id in
+                                                selected = nil
+                                                jump(id)
+                                            }
+                                    }
+                            }
+                            else { Text(L10n.text("Стоимость неизвестна")).foregroundStyle(.secondary) }
+                            }.font(.system(size: 12)).padding(.vertical, 14)
+                            Divider()
                         }
-                        else { Text(L10n.text("Стоимость неизвестна")).foregroundStyle(.secondary) }
-                        }.font(.system(size: 12)).padding(.vertical, 14)
-                        Divider()
                     }
                 }
             }.padding(.horizontal, 28).padding(.vertical, 18)
+        }
+        .onAppear {
+            if ManualReviewController.active?.chatKind == "waste" {
+                toolsMode = .issues
+            }
         }
     }
     private var empty: some View {

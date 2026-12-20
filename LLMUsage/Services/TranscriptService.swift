@@ -55,6 +55,7 @@ struct TranscriptService: Sendable {
             transcript = try TranscriptUsageParser.annotate(transcript, source: session.sourceID, parent: parent)
             if session.sourceID == "claude" { transcript.claudeSessionID = ClaudeTelemetrySanitizer.session(session.rawID) }
             transcript = try TranscriptTimingParser.annotate(transcript, source: session.sourceID)
+            transcript = TranscriptToolDiagnostics.annotate(transcript)
             return transcript
         }
         return try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
@@ -200,6 +201,16 @@ struct TranscriptService: Sendable {
         let subagents = session.sourceID == "claude" ? preferred.filter { $0.path.contains("/\(session.rawID)/subagents/") } : []
         let main = preferred.first { !subagents.contains($0) } ?? preferred[0]
         var transcript = try readFiles([main] + subagents.filter { $0 != main }, source: session.sourceID, sessionID: session.rawID)
+        if session.sourceID == "antigravity" {
+            let matchingDatabases = databases.filter { Self.matches(url: $0, sessionID: session.rawID) }
+                .sorted { $0.path < $1.path }
+            for database in matchingDatabases {
+                if let stepMetrics = try? TranscriptDatabase.readAntigravityStepMetrics(database), !stepMetrics.isEmpty {
+                    Self.applyAntigravityStepMetrics(stepMetrics, to: &transcript)
+                    break
+                }
+            }
+        }
         if preferred.count > 1 {
             transcript.relatedFiles = preferred.filter { $0 != main }
             transcript.notices.append(L10n.text("Есть дополнительные журналы этой сессии. Они доступны в меню «Другие журналы»."))
@@ -301,8 +312,63 @@ struct TranscriptService: Sendable {
         }
         let events = decoder.finish()
         guard !events.isEmpty else { throw TranscriptError.unavailable(L10n.text("Файл пока не содержит записей. Обновите историю после следующего сообщения.")) }
-        if !events.contains(where: \.isMessage) { notices.append(L10n.text("В журнале нет распознанных сообщений. Все доступные записи находятся в служебных событиях.")) }
+        if !events.contains(where: { $0.isMessage || $0.kind == .thinking }) {
+            notices.append(L10n.text("В журнале нет распознанных сообщений. Все доступные записи находятся в служебных событиях."))
+        }
         return .init(events: events, files: files, notices: notices, usageUncertain: uncertain)
+    }
+
+    private static func applyAntigravityStepMetrics(_ metricsByStep: [Int64: AntigravityStepMetrics], to transcript: inout SessionTranscript) {
+        var handledSteps = Set<Int64>()
+        for index in transcript.events.indices {
+            guard let record = transcript.events[index].records.first?.parsedObject,
+                  record["type"] as? String == "PLANNER_RESPONSE",
+                  let stepNumber = record["step_index"] as? NSNumber else { continue }
+            let step = stepNumber.int64Value
+            guard let metrics = metricsByStep[step] else { continue }
+            if transcript.events[index].effort == nil,
+               let effort = TranscriptEffort.fromModel(metrics.displayModel) ?? TranscriptEffort.fromModel(metrics.model) {
+                transcript.events[index].effort = effort
+            }
+            if transcript.events[index].model == nil, let model = metrics.model, !model.isEmpty {
+                transcript.events[index].model = model
+            }
+            guard transcript.events[index].kind == .assistant || transcript.events[index].kind == .thinking else { continue }
+            if transcript.events[index].thinking != nil {
+                transcript.events[index].thinking?.applyRecordedUsage(
+                    reasoningTokens: metrics.reasoningTokens,
+                    outputTokens: metrics.outputTokens
+                )
+                handledSteps.insert(step)
+            } else if let reasoning = metrics.reasoningTokens, reasoning > 0 {
+                transcript.events[index].thinking = TranscriptThinking(
+                    text: "",
+                    isEncrypted: true,
+                    tokens: reasoning,
+                    tokenSource: .recorded,
+                    outputTokens: metrics.outputTokens
+                )
+                handledSteps.insert(step)
+            }
+        }
+        for index in transcript.events.indices {
+            guard transcript.events[index].kind == .tool,
+                  let record = transcript.events[index].records.first?.parsedObject,
+                  record["type"] as? String == "PLANNER_RESPONSE",
+                  let stepNumber = record["step_index"] as? NSNumber else { continue }
+            let step = stepNumber.int64Value
+            guard !handledSteps.contains(step),
+                  let metrics = metricsByStep[step],
+                  let reasoning = metrics.reasoningTokens, reasoning > 0 else { continue }
+            transcript.events[index].thinking = TranscriptThinking(
+                text: "",
+                isEncrypted: true,
+                tokens: reasoning,
+                tokenSource: .recorded,
+                outputTokens: metrics.outputTokens
+            )
+            handledSteps.insert(step)
+        }
     }
 
     static func records(at url: URL, byteLimit: Int = maximumBytes) throws -> (records: [[String: Any]], invalid: Int, bytes: Int) {
@@ -388,9 +454,139 @@ struct TranscriptService: Sendable {
     }
 }
 
+struct AntigravityStepMetrics: Sendable {
+    var model: String?
+    var displayModel: String?
+    var outputTokens: Int64?
+    var reasoningTokens: Int64?
+}
+
 /// SQLite is supplied by macOS. Read-only connections and bound session IDs keep
 /// an active agent's database intact, including its WAL. No CLI or network needed.
 enum TranscriptDatabase {
+    static func readAntigravityStepMetrics(_ url: URL) throws -> [Int64: AntigravityStepMetrics] {
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
+            if let db { sqlite3_close(db) }
+            return [:]
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 1000)
+        let columns = (try? query(db, "PRAGMA table_info(\"steps\")", values: []).compactMap { $0["name"] as? String }) ?? []
+        guard columns.contains("idx"), columns.contains("metadata") else { return [:] }
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT idx, metadata FROM \"steps\" WHERE metadata IS NOT NULL", -1, &statement, nil) == SQLITE_OK else {
+            return [:]
+        }
+        defer { sqlite3_finalize(statement) }
+        var result: [Int64: AntigravityStepMetrics] = [:]
+        var totalBytes = 0
+        while sqlite3_step(statement) == SQLITE_ROW {
+            try Task.checkCancellation()
+            let idx = sqlite3_column_int64(statement, 0)
+            let count = Int(sqlite3_column_bytes(statement, 1))
+            guard count > 0, let pointer = sqlite3_column_blob(statement, 1) else { continue }
+            totalBytes += count
+            guard totalBytes <= TranscriptService.maximumBytes else { break }
+            let buffer = UnsafeBufferPointer(start: pointer.assumingMemoryBound(to: UInt8.self), count: count)
+            if let parsed = parseAntigravityMetadata(buffer) {
+                result[idx] = parsed
+            }
+        }
+        return result
+    }
+
+    private static func parseAntigravityMetadata(_ bytes: UnsafeBufferPointer<UInt8>) -> AntigravityStepMetrics? {
+        func readVarint(_ index: inout Int, end: Int) -> UInt64? {
+            var value: UInt64 = 0
+            var shift: UInt64 = 0
+            while index < end, shift < 64 {
+                let byte = bytes[index]
+                index += 1
+                value |= UInt64(byte & 0x7F) << shift
+                if (byte & 0x80) == 0 { return value }
+                shift += 7
+            }
+            return nil
+        }
+
+        var metrics = AntigravityStepMetrics()
+        var topIndex = 0
+        let topEnd = bytes.count
+        var modelUsageRange: Range<Int>?
+
+        while topIndex < topEnd {
+            guard let tag = readVarint(&topIndex, end: topEnd) else { break }
+            let field = tag >> 3
+            let wire = tag & 0x07
+            switch wire {
+            case 0:
+                guard readVarint(&topIndex, end: topEnd) != nil else { return nil }
+            case 1:
+                guard topIndex + 8 <= topEnd else { return nil }
+                topIndex += 8
+            case 2:
+                guard let lenU64 = readVarint(&topIndex, end: topEnd),
+                      let len = Int(exactly: lenU64),
+                      len >= 0, topIndex + len <= topEnd else { return nil }
+                let range = topIndex..<(topIndex + len)
+                topIndex += len
+                if field == 9 {
+                    modelUsageRange = range
+                } else if field == 21 {
+                    let text = String(decoding: bytes[range], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty { metrics.displayModel = text }
+                }
+            case 5:
+                guard topIndex + 4 <= topEnd else { return nil }
+                topIndex += 4
+            default:
+                return nil
+            }
+        }
+
+        if let usageRange = modelUsageRange {
+            var idx = usageRange.lowerBound
+            let end = usageRange.upperBound
+            while idx < end {
+                guard let tag = readVarint(&idx, end: end) else { break }
+                let field = tag >> 3
+                let wire = tag & 0x07
+                switch wire {
+                case 0:
+                    guard let val = readVarint(&idx, end: end) else { break }
+                    if field == 3, let out = Int64(exactly: val) { metrics.outputTokens = out }
+                    else if field == 9, let reason = Int64(exactly: val) { metrics.reasoningTokens = reason }
+                case 1:
+                    guard idx + 8 <= end else { idx = end; break }
+                    idx += 8
+                case 2:
+                    guard let lenU64 = readVarint(&idx, end: end),
+                          let len = Int(exactly: lenU64),
+                          len >= 0, idx + len <= end else { idx = end; break }
+                    if field == 1 {
+                        let text = String(decoding: bytes[idx..<(idx + len)], as: UTF8.self)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !text.isEmpty, !text.lowercased().hasPrefix("model_placeholder") {
+                            metrics.model = text
+                        }
+                    }
+                    idx += len
+                case 5:
+                    guard idx + 4 <= end else { idx = end; break }
+                    idx += 4
+                default:
+                    idx = end
+                }
+            }
+        }
+
+        guard metrics.reasoningTokens != nil || metrics.outputTokens != nil || metrics.displayModel != nil || metrics.model != nil else {
+            return nil
+        }
+        return metrics
+    }
+
     static func read(_ url: URL, sessionID: String) throws -> [[String: Any]] {
         var db: OpaquePointer?
         guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {

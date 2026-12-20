@@ -55,19 +55,23 @@ struct TranscriptRow: Identifiable, Sendable {
 }
 
 enum TranscriptEventFilter: String, CaseIterable, Identifiable, Sendable {
-    case all, tools, errors
+    case all, thinking, tools, problematicTools, errors
     var id: String { rawValue }
     var title: String {
         switch self {
         case .all: return L10n.text("Все события")
+        case .thinking: return L10n.text("Только размышления")
         case .tools: return L10n.text("Только вызовы")
+        case .problematicTools: return L10n.text("Проблемные вызовы")
         case .errors: return L10n.text("Только ошибки")
         }
     }
     func includes(_ event: TranscriptEvent) -> Bool {
         switch self {
         case .all: return true
+        case .thinking: return event.kind == .thinking || event.thinking != nil
         case .tools: return event.kind == .tool
+        case .problematicTools: return event.kind == .tool && (event.isError || event.toolIssue != nil)
         case .errors: return event.isError
         }
     }
@@ -117,8 +121,17 @@ struct TranscriptSearchResult: Sendable {
             guard request.showContext || !event.isHiddenContext || !request.query.isEmpty
                 || (request.filter == .errors && event.isError) else { continue }
             if !request.query.isEmpty {
-                var matches = ([event.title, event.text, event.input, event.output] + (event.service?.facts ?? []))
-                    .contains { $0.localizedCaseInsensitiveContains(request.query) }
+                var matches = ([
+                    event.title,
+                    event.text,
+                    event.input,
+                    event.output,
+                    event.model ?? "",
+                    event.effort ?? "",
+                    event.thinking?.text ?? "",
+                    event.toolIssue?.searchableText ?? ""
+                ] + (event.service?.facts ?? []))
+                    .contains { !$0.isEmpty && $0.localizedCaseInsensitiveContains(request.query) }
                 if !matches {
                     for record in event.records {
                         try Task.checkCancellation()
