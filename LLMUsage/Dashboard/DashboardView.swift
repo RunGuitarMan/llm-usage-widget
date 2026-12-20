@@ -463,6 +463,12 @@ struct DashboardView: View {
                 }.buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
                     .accessibilityIdentifier("usage-partial-cost")
                     .background { if store.isManualReview { ReviewHealthControlProbe(name: "partial-cost") } }
+            } else if snapshot.distributedBackgroundCost >= 0.005 {
+                Text(L10n.text("Включает \(UsageFormat.cost(snapshot.distributedBackgroundCost)) фоновых вызовов многодневных сессий"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .help(L10n.text("Claude Code сохраняет фоновые SDK-расходы накопительным итогом сессии; их доля распределена пропорционально активности за день."))
             }
             if let previous = previousUsage(for: snapshot) {
                 let change = snapshot.totals.cost - previous.cost

@@ -179,11 +179,37 @@ struct ClaudeAccountingService: Sendable {
         var owners: [String: Int] = [:]
         var replacements = Set<Int>()
         var incomplete = Set<Int>()
+        var missingCountersBySession: [Int: Int] = [:]
         func mark(_ index: Int, _ reason: UsageCostReason) {
             result.sessions[index].usage.costIsIncomplete = true
             let reasons = (result.sessions[index].costReasons ?? []) + [reason]
             result.sessions[index].costReasons = Array(Set(reasons)).sorted { $0.rawValue < $1.rawValue }
             incomplete.insert(index)
+        }
+        func finalizeDiagnostics() {
+            for index in result.sessions.indices where result.sessions[index].sourceID == "claude" {
+                let session = result.sessions[index]
+                guard session.usage.costIsIncomplete == true else {
+                    result.sessions[index].costDiagnostics = nil
+                    continue
+                }
+                let reasons = session.costReasons ?? [.missingPrice]
+                let unpricedParts = session.modelBreakdowns.filter { $0.usage.costIsIncomplete == true }
+                let unpricedModels = Array(Set(unpricedParts.map(\.id).filter { !$0.isEmpty })).sorted()
+                let unpricedTokens = unpricedParts.isEmpty ? session.usage.total : unpricedParts.reduce(Int64(0)) { $0 + $1.usage.total }
+                let missingReqs = missingCountersBySession[index, default: 0]
+                result.sessions[index].costDiagnostics = reasons.prefix(16).map { reason in
+                    SessionCostDiagnostic(
+                        sessionShortID: session.shortID,
+                        sourceID: session.sourceID,
+                        reason: reason,
+                        models: reason == .missingPrice ? (unpricedModels.isEmpty ? session.models : unpricedModels) : session.models,
+                        unpricedTokens: reason == .missingPrice ? max(0, unpricedTokens) : 0,
+                        missingCounterRequests: reason == .countersMissing ? max(0, missingReqs) : 0,
+                        countedCost: max(0, session.usage.cost)
+                    )
+                }
+            }
         }
         for index in result.sessions.indices where result.sessions[index].sourceID == "claude" {
             try Task.checkCancellation()
@@ -237,6 +263,7 @@ struct ClaudeAccountingService: Sendable {
             guard var transcript = parsed else {
                 if let pending = pendingCacheKeys.removeValue(forKey: index) {
                     if incomplete.contains(index) { result.sessions[index].usage.costIsIncomplete = true }
+                    finalizeDiagnostics()
                     ClaudeAccountingMemo.shared.store(pending.key, baseline: pending.baseline, reconciled: result.sessions[index])
                 }
                 continue
@@ -257,8 +284,13 @@ struct ClaudeAccountingService: Sendable {
                 transcript = ClaudeTelemetryAccounting.recover(transcript, sessionID: session.rawID, events: events, day: original.day, rates: rates)
                 replacements.insert(index)
             }
+            ClaudeSessionAccounting.distributeRemainders(&transcript, timezone: original.day.timezone)
             if !sourceUncertain, transcript.usageIsUncertain(on: original.day) { mark(index, .telemetryAmbiguous) }
-            if transcript.hasUnknownCounters(on: original.day) { mark(index, .countersMissing) }
+            let missingCount = transcript.unknownCounterCount(on: original.day)
+            if missingCount > 0 {
+                missingCountersBySession[index] = missingCount
+                mark(index, .countersMissing)
+            }
             for var request in transcript.requests where !request.isReplay && (replacements.contains(index) || request.isSupplemental) {
                 if !request.belongs(to: original.day) {
                     if (request.accountingIntervalStart ?? .distantFuture) < original.day.end,
@@ -279,6 +311,7 @@ struct ClaudeAccountingService: Sendable {
         }
         guard !requests.isEmpty else {
             for index in incomplete { result.sessions[index].usage.costIsIncomplete = true }
+            finalizeDiagnostics()
             for (index, pending) in pendingCacheKeys {
                 ClaudeAccountingMemo.shared.store(pending.key, baseline: pending.baseline, reconciled: result.sessions[index])
             }
@@ -315,6 +348,7 @@ struct ClaudeAccountingService: Sendable {
                 result.sessions[index].modelBreakdowns = []
                 result.sessions[index].models = []
             }
+            var backgroundBySession: [Int: [SessionBackgroundAllocation]] = [:]
             for request in requests {
                 guard let index = owners[request.id] else { continue }
                 guard !failed.contains(index) else { continue }
@@ -329,10 +363,39 @@ struct ClaudeAccountingService: Sendable {
                     result.sessions[index].modelBreakdowns.append(.init(id: request.modelForAccounting, usage: usage))
                     if !result.sessions[index].models.contains(request.modelForAccounting) { result.sessions[index].models.append(request.modelForAccounting) }
                 }
+                if request.isSupplemental && (usage.total > 0 || usage.cost > 0) {
+                    var list = backgroundBySession[index, default: []]
+                    if let existingIdx = list.firstIndex(where: {
+                        $0.model == request.modelForAccounting && $0.isDistributedAcrossDays == request.isDistributedSupplemental
+                    }) {
+                        list[existingIdx].tokens += usage.total
+                        list[existingIdx].cost += usage.cost
+                        if let s = request.supplementalSpanStart {
+                            list[existingIdx].spanStart = list[existingIdx].spanStart.map { min($0, s) } ?? s
+                        }
+                        if let e = request.supplementalSpanEnd {
+                            list[existingIdx].spanEnd = list[existingIdx].spanEnd.map { max($0, e) } ?? e
+                        }
+                    } else {
+                        list.append(SessionBackgroundAllocation(
+                            model: request.modelForAccounting,
+                            tokens: usage.total,
+                            cost: usage.cost,
+                            isDistributedAcrossDays: request.isDistributedSupplemental,
+                            spanStart: request.supplementalSpanStart,
+                            spanEnd: request.supplementalSpanEnd
+                        ))
+                    }
+                    backgroundBySession[index] = list
+                }
+            }
+            for (index, allocations) in backgroundBySession where !failed.contains(index) {
+                result.sessions[index].backgroundAllocations = Array(allocations.prefix(32))
             }
         } catch is CancellationError { throw CancellationError() }
         catch { for index in Set(owners.values) { mark(index, .calculationFailed) } }
         for index in incomplete { result.sessions[index].usage.costIsIncomplete = true }
+        finalizeDiagnostics()
         for (index, pending) in pendingCacheKeys {
             ClaudeAccountingMemo.shared.store(pending.key, baseline: pending.baseline, reconciled: result.sessions[index])
         }

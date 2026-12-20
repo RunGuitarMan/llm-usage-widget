@@ -123,6 +123,17 @@ struct UsageProblemsView: View {
             ForEach(problem.costReasons ?? [], id: \.rawValue) { reason in
                 Text(reason.explanation).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
+            if let diagnostics = problem.costDiagnostics, !diagnostics.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(L10n.text("Что именно не удалось рассчитать")).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    ForEach(diagnostics) { item in
+                        Text("• " + item.localizedSummary())
+                            .font(.callout)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
                 if let date = problem.lastSuccess {
                     GridRow {

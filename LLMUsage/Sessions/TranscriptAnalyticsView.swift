@@ -311,6 +311,12 @@ struct TranscriptMetricsView: View {
                         }
                     }
                 } else { Text(L10n.text("Вся сессия. Без сверки с дневным отчётом.")) }
+                if summary.backgroundUsage.total > 0 || summary.backgroundUsage.cost > 0 {
+                    Text(summary.hasDistributedBackground
+                        ? L10n.text("В том числе фоновые вызовы сессии (доля дня): \(TranscriptUsageFormat.cost(summary.backgroundUsage)) · \(UsageFormat.exact(summary.backgroundUsage.total)) токенов")
+                        : L10n.text("В том числе фоновые вызовы сессии: \(TranscriptUsageFormat.cost(summary.backgroundUsage)) · \(UsageFormat.exact(summary.backgroundUsage.total)) токенов"))
+                        .foregroundStyle(.secondary)
+                }
                 if transcript.imported { Text(L10n.text("Выбран отдельный файл; соответствие сессии не подтверждено.")) }
                 if summary.unknownDates > 0 { Text(L10n.text("Без времени: \(summary.unknownDates) обращений")) }
                 if transcript.usageUncertain { Text(L10n.text("Часть исходных данных не подтверждена.")) }

@@ -133,6 +133,16 @@ enum SnapshotFiles {
                           && session.modelBreakdowns.count <= 100_000
                           && session.modelBreakdowns.allSatisfy { validUsage($0.usage, limit: 5_000_000_000_000, costLimit: 1e12) }
                           && (0...1_000_000_000_000).contains(session.reasoningOutputTokens ?? 0)
+                          && (session.backgroundAllocations?.count ?? 0) <= 64
+                          && (session.backgroundAllocations ?? []).allSatisfy {
+                              (0...5_000_000_000_000).contains($0.tokens) && $0.cost.isFinite && $0.cost >= 0 && $0.cost <= 1e12
+                          }
+                          && (session.costDiagnostics?.count ?? 0) <= 64
+                          && (session.costDiagnostics ?? []).allSatisfy {
+                              (0...5_000_000_000_000).contains($0.unpricedTokens)
+                                  && (0...1_000_000).contains($0.missingCounterRequests)
+                                  && $0.countedCost.isFinite && $0.countedCost >= 0 && $0.countedCost <= 1e12
+                          }
                   }) else { throw UsageError.sharedContainer("Invalid values in saved snapshot") }
         }
     }

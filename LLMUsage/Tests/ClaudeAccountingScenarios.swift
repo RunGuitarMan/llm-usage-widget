@@ -336,15 +336,51 @@ enum ClaudeAccountingScenarios {
                         "Streaming changed accounting totals")
             try require(!TranscriptUsageParser.records(parsed).contains { $0.text.contains("large-private-tool-body") }, "Accounting retained message bodies")
         }
-        await check("Claude accounting: cumulative overhead crossing midnight stays out of arbitrary daily buckets") {
-            var rows = try fixtures()[1]["records"] as! [[String: Any]]
-            rows[0]["timestamp"] = "2026-10-06T23:59:00Z"
-            let value = try decode(rows)
-            let day = UsageDay(date: TranscriptJSON.date("2026-10-07T12:00:00Z")!, timezone: "UTC")
-            let summary = TranscriptUsageSummary(transcript: value, day: day, policy: .init())
-            try require(summary.reported.input == 48 && summary.unknownDates == 1, "Whole cumulative overhead assigned to final day")
-            let whole = TranscriptUsageSummary(transcript: value, day: nil, policy: .init())
+        await check("Claude accounting: multi-day cost-state distributes by daily activity and accepts explicit web-search totals") {
+            // 1. Prompt before midnight whose API turns all ran on the next day stays 100% on the active day.
+            var singleActiveDayRows = try fixtures()[1]["records"] as! [[String: Any]]
+            singleActiveDayRows[0]["timestamp"] = "2026-10-06T23:59:00Z"
+            let singleActive = try decode(singleActiveDayRows)
+            let day1 = UsageDay(date: TranscriptJSON.date("2026-10-06T12:00:00Z")!, timezone: "UTC")
+            let day2 = UsageDay(date: TranscriptJSON.date("2026-10-07T12:00:00Z")!, timezone: "UTC")
+            let s1 = TranscriptUsageSummary(transcript: singleActive, day: day1, policy: .init())
+            let s2 = TranscriptUsageSummary(transcript: singleActive, day: day2, policy: .init())
+            let whole = TranscriptUsageSummary(transcript: singleActive, day: nil, policy: .init())
+            try require(s1.reported.total == 0 && s2.reported.input == 2518 && s2.unknownDates == 0 && !s2.hasDistributedBackground,
+                        "Inactive prompt-only day stole tokens or left unknownDates=\(s2.unknownDates)")
             try require(whole.reported.input == 2518, "Full session overhead was lost")
+
+            // 2. Genuine multi-day activity splits every token bucket proportionally with exact conservation.
+            let haiku = "claude-haiku-4-5-20251001"
+            var opusUsage = modelTotal([14805, 159909, 50195689, 3602119], cost: 31.31)
+            opusUsage["cacheCreationEphemeral5mInputTokens"] = 3602119
+            opusUsage["cacheCreationEphemeral1hInputTokens"] = 0
+            var haikuSearchUsage = modelTotal([37535, 1701, 0, 2000], cost: 0.045)
+            haikuSearchUsage["webSearchRequests"] = 2
+            haikuSearchUsage["cacheCreationEphemeral5mInputTokens"] = 2000
+            haikuSearchUsage["cacheCreationEphemeral1hInputTokens"] = 0
+            var r1 = response("d1-turn", at: "2026-12-19T18:00:00Z", tokens: [264, 129040, 24400941, 1642682])
+            var r1Msg = r1["message"] as! [String: Any]; var r1U = r1Msg["usage"] as! [String: Any]
+            r1U["cache_creation"] = ["ephemeral_5m_input_tokens": 1642682, "ephemeral_1h_input_tokens": 0]
+            r1Msg["usage"] = r1U; r1["message"] = r1Msg
+            var r2 = response("d2-turn", at: "2026-12-20T14:00:00Z", tokens: [42, 25956, 13147002, 707349])
+            var r2Msg = r2["message"] as! [String: Any]; var r2U = r2Msg["usage"] as! [String: Any]
+            r2U["cache_creation"] = ["ephemeral_5m_input_tokens": 707349, "ephemeral_1h_input_tokens": 0]
+            r2Msg["usage"] = r2U; r2["message"] = r2Msg
+            let multiTranscript = try decode(files: [[r1, r2, total(models: [costStateModel: opusUsage, haiku: haikuSearchUsage])]])
+            try require(multiTranscript.claudeSnapshotValidated && !multiTranscript.usageUncertain,
+                        "Explicit 2.1.x cost-state with webSearchRequests > 0 was rejected")
+            let dec19 = UsageDay(date: TranscriptJSON.date("2026-12-19T12:00:00Z")!, timezone: "UTC")
+            let dec20 = UsageDay(date: TranscriptJSON.date("2026-12-20T12:00:00Z")!, timezone: "UTC")
+            let sum19 = TranscriptUsageSummary(transcript: multiTranscript, day: dec19, policy: .init())
+            let sum20 = TranscriptUsageSummary(transcript: multiTranscript, day: dec20, policy: .init())
+            let sumAll = TranscriptUsageSummary(transcript: multiTranscript, day: nil, policy: .init())
+            try require(sum19.unknownDates == 0 && sum20.unknownDates == 0 && sum19.hasDistributedBackground && sum20.hasDistributedBackground,
+                        "Multi-day distributed remainder still flagged unknownDates")
+            try require(tokens(sum19.reported + sum20.reported) == tokens(sumAll.reported),
+                        "Distributed daily tokens did not sum to 100% of cost-state: \(tokens(sum19.reported + sum20.reported)) vs \(tokens(sumAll.reported))")
+            try require(sum19.backgroundUsage.input > sum20.backgroundUsage.input && sum20.backgroundUsage.input > 0,
+                        "Higher-activity day did not receive the larger proportional share")
         }
         await runCostState(check: check)
     }
@@ -450,5 +486,53 @@ enum ClaudeAccountingScenarios {
         let session = report.sessions.first { $0.rawID == costStateID(restarted) }
         try require(session?.usage.costIsIncomplete == true && session?.costReasons?.contains(.countersMissing) == true,
                     "Unknown subagent counters published as a complete day")
+        try require((session?.visibleCostDiagnostics.first?.missingCounterRequests ?? 0) > 0,
+                    "Pending subagent counter count missing from SessionCostDiagnostic")
+
+        // Live end-to-end check for a multi-day continuous cost-state session:
+        // neither day triggers dayBoundary/costIsIncomplete, daily totals sum to 100% of /cost,
+        // and Chat reconciles with Daily Report on every day.
+        let multiSID = "00000000-0000-4000-8000-000000000288"
+        var multiTotal = modelTotal([14805, 159909, 50195689, 3602119], cost: 0)
+        multiTotal["cacheCreationEphemeral5mInputTokens"] = 3602119
+        multiTotal["cacheCreationEphemeral1hInputTokens"] = 0
+        var m1 = response("m-d1", at: "2026-12-19T18:00:00Z", tokens: [264, 129040, 24400941, 1642682], sid: multiSID)
+        var m1Msg = m1["message"] as! [String: Any]; var m1U = m1Msg["usage"] as! [String: Any]
+        m1U["cache_creation"] = ["ephemeral_5m_input_tokens": 1642682, "ephemeral_1h_input_tokens": 0]
+        m1Msg["usage"] = m1U; m1["message"] = m1Msg
+        var m2 = response("m-d2", at: "2026-12-20T14:00:00Z", tokens: [42, 25956, 13147002, 707349], sid: multiSID)
+        var m2Msg = m2["message"] as! [String: Any]; var m2U = m2Msg["usage"] as! [String: Any]
+        m2U["cache_creation"] = ["ephemeral_5m_input_tokens": 707349, "ephemeral_1h_input_tokens": 0]
+        m2Msg["usage"] = m2U; m2["message"] = m2Msg
+        let multiData = try [m1, m2, total(multiSID, models: [costStateModel: multiTotal])].reduce(into: Data()) { acc, row in
+            acc += try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]); acc.append(10)
+        }
+        try multiData.write(to: logs.appendingPathComponent(multiSID + ".jsonl"))
+        let dec19 = UsageDay(date: TranscriptJSON.date("2026-12-19T12:00:00Z")!, timezone: "UTC")
+        let dec20 = UsageDay(date: TranscriptJSON.date("2026-12-20T12:00:00Z")!, timezone: "UTC")
+        let rep19 = try await service.fetch(day: dec19, customPath: wrapper.path)
+        let rep20 = try await service.fetch(day: dec20, customPath: wrapper.path)
+        guard let sess19 = rep19.sessions.first(where: { $0.rawID == multiSID }),
+              let sess20 = rep20.sessions.first(where: { $0.rawID == multiSID }) else {
+            throw AccountingFailure(description: "Multi-day cost-state session missing")
+        }
+        try require(sess19.usage.costIsIncomplete != true && sess20.usage.costIsIncomplete != true,
+                    "Multi-day cost-state still marked day incomplete: \(sess19.costReasons ?? []) / \(sess20.costReasons ?? [])")
+        try require(sess19.visibleBackgroundSummary?.isDistributedAcrossDays == true
+            && sess20.visibleBackgroundSummary?.isDistributedAcrossDays == true,
+            "Multi-day background attribution metadata missing")
+        try require(tokens(sess19.usage + sess20.usage) == [14805, 159909, 50195689, 3602119],
+                    "Multi-day daily reports lost cost-state tokens: \(tokens(sess19.usage + sess20.usage))")
+        let expectedFullCost = price([14805, 159909, 50195689, 3602119])
+        try require(abs((sess19.usage.cost + sess20.usage.cost) - expectedFullCost) < 1e-6,
+                    "Multi-day daily costs \(sess19.usage.cost + sess20.usage.cost) differ from full /cost \(expectedFullCost)")
+        for (checkDay, checkRep, checkSess) in [(dec19, rep19, sess19), (dec20, rep20, sess20)] {
+            let loaded = try await TranscriptService(environment: environment).load(session: checkSess)
+            let priced = try await TranscriptCostService(runtime: nil, archive: archive)
+                .price(loaded, source: "claude", customPath: wrapper.path, pricingKey: checkRep.pricingKey, timezone: checkDay.timezone)
+            let chatSummary = TranscriptUsageSummary(transcript: priced, day: checkDay, policy: .init())
+            try require(chatSummary.reconciles(with: checkSess.usage, transcript: priced),
+                        "Multi-day chat and daily report diverged on \(checkDay.key): chat=\(chatSummary.reported) report=\(checkSess.usage)")
+        }
     }
 }

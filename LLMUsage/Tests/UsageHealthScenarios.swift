@@ -362,5 +362,47 @@ enum UsageHealthScenarios {
             let published = await repository.readStatus()
             try requireHealth(store.problems().isEmpty && published?.presentation?.storageError == nil, "Storage recovery remained stuck")
         }
+        await check("Health: small widget opens overview for informational notes, diagnostics quantify missing costs and engine upgrade drops stale cost issues") {
+            let costOnly = [UsageProblem(reference: .init(kind: .cost, day: today), models: ["custom/unknown"], costReasons: [.missingPrice])]
+            let historyOnly = [UsageProblem(reference: .init(kind: .history), missingDays: [today.adding(days: -1)])]
+            let urgentStale = [UsageProblem(reference: .init(kind: .stale, day: today))]
+            try requireHealth(UsageHealth.widgetDestination(isSmallFamily: true, hasSnapshot: true, hasHistory: true,
+                                                            sessionsDay: today, isSessionsVariant: false, problems: costOnly) == .overview,
+                              "Small widget hijacked click to problem sheet for informational cost note")
+            try requireHealth(UsageHealth.widgetDestination(isSmallFamily: true, hasSnapshot: true, hasHistory: true,
+                                                            sessionsDay: today, isSessionsVariant: true, problems: historyOnly) == .datedSessions(today),
+                              "Small sessions widget hijacked click to problem sheet for informational history note")
+            try requireHealth(UsageHealth.widgetDestination(isSmallFamily: true, hasSnapshot: true, hasHistory: true,
+                                                            sessionsDay: today, isSessionsVariant: false, problems: urgentStale + costOnly) == .problem(.init(kind: .stale, day: today)),
+                              "Small widget ignored urgent operational problem")
+            try requireHealth(UsageHealth.widgetDestination(isSmallFamily: true, hasSnapshot: false, hasHistory: false,
+                                                            sessionsDay: nil, isSessionsVariant: false, problems: costOnly) == .problem(.init(kind: .cost, day: today)),
+                              "Empty small widget ignored available diagnostic")
+
+            // Quantified SessionCostDiagnostic localization in RU and EN.
+            for reason in UsageCostReason.allCases {
+                let diag = SessionCostDiagnostic(sessionShortID: "288cd091", sourceID: "claude", reason: reason,
+                                                 models: ["custom/model-x"], unpricedTokens: 142_500,
+                                                 missingCounterRequests: 3, countedCost: 6.69)
+                let ru = diag.localizedSummary(language: .russian)
+                let en = diag.localizedSummary(language: .english)
+                try requireHealth(!ru.isEmpty && !en.isEmpty && en.range(of: "[А-Яа-я]", options: .regularExpression) == nil,
+                                  "Untranslated SessionCostDiagnostic for \(reason): \(en)")
+            }
+
+            // Engine upgrade drops stale restoredCostIssues from an older engineID.
+            let oldContext = UsageDataContext(timezone: "UTC", customPath: "", updateMode: .allAgents, engineID: "ccusage/20/contract-3/telemetry-accounting-3")
+            let currentContext = UsageDataContext(timezone: "UTC", customPath: "", updateMode: .allAgents, engineID: "ccusage/20/contract-3/telemetry-accounting-4")
+            var staleDay = snapshot(); staleDay.day = today.adding(days: -4); staleDay.dataContext = oldContext
+            staleDay.sessions[0].usage.costIsIncomplete = true; staleDay.sessions[0].costReasons = [.dayBoundary]
+            var savedHistory = UsageHistory(context: oldContext)
+            savedHistory.record(staleDay, today: today, now: now)
+            let savedStatus = RefreshStatus(
+                attemptedAt: now, message: nil, refreshMinutes: 3, dataContext: currentContext,
+                presentation: .init(snapshot: nil, previous: nil, history: savedHistory, failures: [], costIssues: [], lastAttempt: now)
+            )
+            try requireHealth(!UsageHealth.problems(snapshot: nil, history: savedHistory, status: savedStatus, now: now).contains { $0.reference.kind == .cost },
+                              "Stale old-engine history day flashed an obsolete cost warning after engine upgrade")
+        }
     }
 }

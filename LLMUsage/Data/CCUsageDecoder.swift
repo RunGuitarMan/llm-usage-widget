@@ -80,13 +80,29 @@ enum CCUsageDecoder {
             if let reasoning, !(0...1_000_000_000_000).contains(reasoning) {
                 throw UsageError.malformedJSON("Out-of-range reasoning token count")
             }
-            return UsageSession(id: unified ? UsageSource.sessionID(agent: source, rawID: rawID) : rawID,
+            var session = UsageSession(id: unified ? UsageSource.sessionID(agent: source, rawID: rawID) : rawID,
                                 models: Array(Set(names.filter { !$0.isEmpty })).sorted(), usage: usage,
                                 lastActivity: parseDate(activity, timezone: timezone),
                                 activityHasTime: activity?.contains("T") ?? false,
                                 projectPath: metadata?.projectPath ?? projectPath, modelBreakdowns: breakdowns,
                                 agent: source, originalID: rawID, reasoningOutputTokens: reasoning,
                                 costReasons: usage.costIsIncomplete == true ? [.missingPrice] : nil)
+            if usage.costIsIncomplete == true {
+                let unpricedParts = breakdowns.filter { $0.usage.costIsIncomplete == true }
+                let unpricedModels = Array(Set(unpricedParts.map(\.id).filter { !$0.isEmpty })).sorted()
+                let unpricedTokens = unpricedParts.isEmpty ? usage.total : unpricedParts.reduce(Int64(0)) { $0 + $1.usage.total }
+                session.costDiagnostics = [
+                    SessionCostDiagnostic(
+                        sessionShortID: session.shortID,
+                        sourceID: session.sourceID,
+                        reason: .missingPrice,
+                        models: unpricedModels.isEmpty ? session.models : unpricedModels,
+                        unpricedTokens: max(0, unpricedTokens),
+                        countedCost: max(0, usage.cost)
+                    )
+                ]
+            }
+            return session
         }
     }
 

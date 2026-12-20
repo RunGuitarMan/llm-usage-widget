@@ -12,6 +12,7 @@ struct ClaudeAccountingCoverage: Sendable {
     var until: Date? = nil
     var start: Date? = nil
     var covered = true
+    var segmentIndex: Int? = nil
 
     static func state(_ entries: [ClaudeAccountingCoverage], model: String, date: Date) -> State {
         let relevant = entries.filter { ClaudeTelemetryReconciler.modelsAgree($0.model, model) }
@@ -24,6 +25,20 @@ struct ClaudeAccountingCoverage: Sendable {
         guard let until = last.until else { return last.covered ? .covered : .billable }
         return date >= until ? .billable : .unknown
     }
+
+    static func coveredSegmentIndex(_ entries: [ClaudeAccountingCoverage], model: String, date: Date) -> Int? {
+        let relevant = entries.filter { ClaudeTelemetryReconciler.modelsAgree($0.model, model) }
+        guard let last = relevant.last else { return nil }
+        for entry in relevant {
+            guard let through = entry.through else { return nil }
+            if entry.start.map({ date > $0 }) ?? true, date <= through {
+                return entry.covered ? entry.segmentIndex : nil
+            }
+        }
+        guard let through = last.through, date > through else { return nil }
+        if last.until == nil { return last.covered ? last.segmentIndex : nil }
+        return nil
+    }
 }
 
 /// Complete transcript accounting from identified, successful API calls. Prices
@@ -32,10 +47,21 @@ struct ClaudeAccountingCoverage: Sendable {
 enum ClaudeTelemetryAccounting {
     static let fields = ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
 
+    /// Claude Code <= 2.1.332 OTel `api_request` records did not include `request_id`.
+    private static func isLegacyRequestlessTelemetryVersion(_ version: String?) -> Bool {
+        guard let version else { return false }
+        let parts = version.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 3 else { return false }
+        if parts[0] != 2 { return parts[0] < 2 }
+        if parts[1] != 1 { return parts[1] < 1 }
+        return parts[2] <= 332
+    }
+
     static func recover(_ original: SessionTranscript, sessionID: String, events: [ClaudeTelemetryEvent], day: UsageDay? = nil,
-                        rates: [String: [String: Double]] = [:]) -> SessionTranscript {
+                        rates: [String: [String: Double]] = [:], timezone: String? = nil) -> SessionTranscript {
         guard let sid = ClaudeTelemetrySanitizer.session(sessionID), !original.imported else { return original }
         var result = original
+        let effectiveTimezone = day?.timezone ?? timezone ?? "UTC"
         let allEvents = events.filter { $0.sessionID == sid && $0.kind == .apiRequest }
         let dayRequests = original.requests.filter { request in day.map { request.belongs(to: $0) } ?? true }
         let requestIDs = Set(dayRequests.compactMap { $0.telemetryIdentity?.requestID })
@@ -76,8 +102,137 @@ enum ClaudeTelemetryAccounting {
                 partialIdentityRequests[modelKey, default: []].append(index)
             }
         }
+
+        let hasUncoveredIncompleteOrRequestlessRequests = original.requests.contains { req in
+            guard !req.isReplay, !req.isSupplemental, !req.snapshotCovered else { return false }
+            if let day, !req.belongs(to: day) { return false }
+            let identity = req.telemetryIdentity?.sessionID == sid ? req.telemetryIdentity : nil
+            let lacksAllIDs = identity?.requestID == nil && identity?.clientRequestID == nil
+            let missingCounter = req.countersUnknown || fields.contains { req.billing.tokens[$0] == nil }
+            return lacksAllIDs || missingCounter
+        }
+
+        func isUnidentifiableDuplicate(_ event: ClaudeTelemetryEvent, date: Date, model: String, tokens: [String: Int64]) -> Bool {
+            let modelKey = ClaudeTelemetryReconciler.modelKey(model)
+            let duration = max(0, (event.durationMS ?? 0) / 1_000)
+            let earliest = date.addingTimeInterval(-duration - 3_600)
+            let latest = date.addingTimeInterval(3_600)
+            return (partialIdentityRequests[modelKey] ?? []).contains { idx in
+                let other = original.requests[idx]
+                let identity = other.telemetryIdentity?.sessionID == sid ? other.telemetryIdentity : nil
+                let lacksSharedID = event.requestID == nil ? (identity?.clientRequestID == nil)
+                    : event.clientRequestID == nil ? (identity?.requestID == nil)
+                    : (identity?.requestID == nil && identity?.clientRequestID == nil)
+                guard lacksSharedID else { return false }
+                if let rowDate = other.timestamp, rowDate < earliest || rowDate > latest { return false }
+                return fields.allSatisfy { field in
+                    let old = other.billing.tokens[field, default: 0]
+                    return old == 0 || old == tokens[field] || (field == "output_tokens" && old <= tokens[field]!)
+                }
+            }
+        }
+
+        // Pre-carve identified, dated unlinked/service telemetry events out of multi-day
+        // `cost-state` remainders across the whole session so they land on their exact days
+        // instead of being blocked by `.covered` or approximated across midnight.
+        let hasMultiDaySupplemental = result.requests.contains { req in
+            guard req.isSupplemental, let sStart = req.accountingIntervalStart,
+                  let sEnd = req.accountingIntervalEnd ?? req.timestamp else { return false }
+            return UsageDay(date: sStart, timezone: effectiveTimezone) != UsageDay(date: sEnd, timezone: effectiveTimezone)
+        }
+        if hasMultiDaySupplemental {
+            var carvedSeen = Set<String>()
+            for event in allEvents.sorted(by: { $0.date == $1.date ? ($0.callKey ?? "") < ($1.callKey ?? "") : $0.date < $1.date }) {
+                guard let key = event.callKey, !conflicts.contains(key), carvedSeen.insert(key).inserted,
+                      let date = event.timestamp, let model = event.model,
+                      ClaudeTelemetrySanitizer.model(model) != nil,
+                      let input = event.input, let output = event.output, let read = event.cacheRead, let write = event.cacheWrite,
+                      [input, output, read, write].allSatisfy({ $0 >= 0 && $0 <= 1_000_000_000_000 }),
+                      let speed = event.speed else { continue }
+                let candidates = Set((event.requestID.flatMap { requestIndexes[$0] } ?? [])
+                    + (event.clientRequestID.flatMap { clientIndexes[$0] } ?? []))
+                guard candidates.isEmpty,
+                      let segIdx = ClaudeAccountingCoverage.coveredSegmentIndex(result.claudeAccountingCoverage, model: model, date: date),
+                      let suppIdx = result.requests.firstIndex(where: { req in
+                          guard req.isSupplemental, req.coverageSegmentIndex == segIdx,
+                                ClaudeTelemetryReconciler.modelsAgree(model, req.model),
+                                let sStart = req.accountingIntervalStart,
+                                let sEnd = req.accountingIntervalEnd ?? req.timestamp else { return false }
+                          return UsageDay(date: sStart, timezone: effectiveTimezone) != UsageDay(date: sEnd, timezone: effectiveTimezone)
+                      }) else { continue }
+                let billingSpeed = speed == .fast ? "fast" : "standard"
+                let tokens = Dictionary(uniqueKeysWithValues: zip(fields, [input, output, read, write]))
+                let aliases = models.filter { ClaudeTelemetryReconciler.modelsAgree($0, model) }
+                guard aliases.count <= 1 || aliases.contains(model),
+                      !isUnidentifiableDuplicate(event, date: date, model: model, tokens: tokens),
+                      result.requests.count < TranscriptUsageParser.maximumRequests else { continue }
+                var cache: [String: Int64] = [:]
+                if write > 0 {
+                    guard billingSpeed == "standard", let cost = event.costUSD.flatMap({ Double($0) }),
+                          let rate = ClaudeTelemetryReconciler.rate(for: model, in: rates),
+                          let split = ClaudeCacheTTL.split(cost: cost, input: input, output: output, read: read, write: write, rates: rate)
+                    else { continue }
+                    cache = split
+                }
+                var supp = result.requests[suppIdx]
+                guard supp.usage.input >= input, supp.usage.output >= output,
+                      supp.usage.cacheRead >= read, supp.usage.cacheCreate >= write else { continue }
+                let suppExplicitSplit = supp.usage.cacheCreate > 0 && supp.billing.cacheCreation.values.reduce(0, +) == supp.usage.cacheCreate
+                if suppExplicitSplit && write > 0 {
+                    let s5 = supp.billing.cacheCreation["ephemeral_5m_input_tokens", default: 0]
+                    let s1 = supp.billing.cacheCreation["ephemeral_1h_input_tokens", default: 0]
+                    let e5 = cache["ephemeral_5m_input_tokens", default: 0]
+                    let e1 = cache["ephemeral_1h_input_tokens", default: 0]
+                    guard s5 >= e5, s1 >= e1 else { continue }
+                    let remWrite = supp.usage.cacheCreate - write
+                    supp.billing.cacheCreation = remWrite > 0
+                        ? ["ephemeral_5m_input_tokens": s5 - e5, "ephemeral_1h_input_tokens": s1 - e1]
+                        : [:]
+                }
+                supp.usage.input -= input
+                supp.usage.output -= output
+                supp.usage.cacheRead -= read
+                supp.usage.cacheCreate -= write
+                supp.billing.tokens["input_tokens"] = supp.usage.input
+                supp.billing.tokens["output_tokens"] = supp.usage.output
+                supp.billing.tokens["cache_read_input_tokens"] = supp.usage.cacheRead
+                supp.billing.tokens["cache_creation_input_tokens"] = supp.usage.cacheCreate
+                result.requests[suppIdx] = supp
+
+                let tariffModel = aliases.contains(model) ? model : aliases.first ?? model
+                let newIndex = result.requests.count
+                if let id = event.requestID { requestIndexes[id, default: []].append(newIndex) }
+                if let id = event.clientRequestID { clientIndexes[id, default: []].append(newIndex) }
+                result.requests.append(.init(
+                    id: "request-telemetry-" + TelemetryJSON.hash(Data((sid + ":" + key).utf8)),
+                    model: tariffModel, timestamp: date, eventIDs: [],
+                    billing: .init(tokens: tokens, speed: billingSpeed, cacheCreation: cache),
+                    usage: .init(input: input, output: output, cacheCreate: write, cacheRead: read, costIsIncomplete: true),
+                    sequence: result.requests.count + 1,
+                    accountingModel: billingSpeed == "fast" ? tariffModel + "-fast" : nil,
+                    telemetryIdentity: .init(sessionID: sid, requestID: event.requestID, clientRequestID: event.clientRequestID),
+                    telemetryRecovery: "added",
+                    snapshotCovered: true,
+                    coverageSegmentIndex: segIdx
+                ))
+                seen.insert(key)
+                recovered += 1
+            }
+        }
+
         for event in selected.sorted(by: { $0.date == $1.date ? ($0.callKey ?? "") < ($1.callKey ?? "") : $0.date < $1.date }) {
-            guard let key = event.callKey, !conflicts.contains(key) else { flagUncertain(event.timestamp); continue }
+            guard let key = event.callKey else {
+                if let date = event.timestamp, let model = event.model,
+                   ClaudeAccountingCoverage.state(result.claudeAccountingCoverage, model: model, date: date) == .covered {
+                    continue
+                }
+                if !hasUncoveredIncompleteOrRequestlessRequests && isLegacyRequestlessTelemetryVersion(event.claudeVersion) {
+                    continue
+                }
+                flagUncertain(event.timestamp)
+                continue
+            }
+            guard !conflicts.contains(key) else { flagUncertain(event.timestamp); continue }
             guard seen.insert(key).inserted else { continue }
             guard let date = event.timestamp, let model = event.model,
                   ClaudeTelemetrySanitizer.model(model) != nil,
@@ -143,26 +298,8 @@ enum ClaudeTelemetryAccounting {
             } else {
                 let aliases = models.filter { ClaudeTelemetryReconciler.modelsAgree($0, model) }
                 guard aliases.count <= 1 || aliases.contains(model) else { flagUncertain(date); continue }
-                // Requestless transcript rows may already own this API call when
-                // their missing identity, counters and time window are compatible.
-                let modelKey = ClaudeTelemetryReconciler.modelKey(model)
-                let duration = max(0, (event.durationMS ?? 0) / 1_000)
-                let earliest = date.addingTimeInterval(-duration - 3_600)
-                let latest = date.addingTimeInterval(3_600)
-                let unidentifiable = (partialIdentityRequests[modelKey] ?? []).contains { idx in
-                    let other = original.requests[idx]
-                    let identity = other.telemetryIdentity?.sessionID == sid ? other.telemetryIdentity : nil
-                    let lacksSharedID = event.requestID == nil ? (identity?.clientRequestID == nil)
-                        : event.clientRequestID == nil ? (identity?.requestID == nil)
-                        : (identity?.requestID == nil && identity?.clientRequestID == nil)
-                    guard lacksSharedID else { return false }
-                    if let rowDate = other.timestamp, rowDate < earliest || rowDate > latest { return false }
-                    return fields.allSatisfy { field in
-                        let old = other.billing.tokens[field, default: 0]
-                        return old == 0 || old == tokens[field] || (field == "output_tokens" && old <= tokens[field]!)
-                    }
-                }
-                guard !unidentifiable, result.requests.count < TranscriptUsageParser.maximumRequests else { flagUncertain(date); continue }
+                guard !isUnidentifiableDuplicate(event, date: date, model: model, tokens: tokens),
+                      result.requests.count < TranscriptUsageParser.maximumRequests else { flagUncertain(date); continue }
                 let tariffModel = aliases.contains(model) ? model : aliases.first ?? model
                 let index = result.requests.count
                 if let id = event.requestID { requestIndexes[id, default: []].append(index) }

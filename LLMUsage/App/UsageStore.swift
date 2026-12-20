@@ -441,7 +441,7 @@ final class UsageStore: ObservableObject {
             if status?.dataContext?.canDisplay(alongside: context) == true {
                 lastAttempt = status?.attemptedAt
                 if let presentation = status?.presentation {
-                    restoredCostIssues = presentation.costIssues
+                    restoredCostIssues = status?.dataContext == context ? presentation.costIssues : []
                     lastAttempt = presentation.lastAttempt
                     history = presentation.history?.applyingExclusions(modelExclusionPolicy)
                     todaySnapshot = presentation.snapshot?.applyingExclusions(modelExclusionPolicy)

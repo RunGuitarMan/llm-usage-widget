@@ -374,7 +374,7 @@ enum ReviewSize: String, CaseIterable, Identifiable {
                 transcript.events[1].text = String(repeating: "## Длинный ответ\n\nПроверка переноса строк, **выделения**, `кода` и прокрутки.\n\n", count: 180)
             }
             return transcript
-        }, price: { [weak self] transcript, _, _, _ in
+        }, price: { [weak self] transcript, _, _, _, _ in
             if self?.chatKind == "partial" { throw UsageError.processFailed(1, "Не удалось определить все тарифы") }
             return transcript
         })

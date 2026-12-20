@@ -33,6 +33,11 @@ struct TranscriptRequest: Identifiable, Sendable {
     /// the requests it shares with the transcript. Used to recover the TTL split.
     var snapshotCost: Double?
     var snapshotCoveredIDs: [String] = []
+    var snapshotAllSegmentIDs: [String] = []
+    var coverageSegmentIndex: Int? = nil
+    var isDistributedSupplemental = false
+    var supplementalSpanStart: Date? = nil
+    var supplementalSpanEnd: Date? = nil
     var isSupplemental: Bool { accountingIntervalStart != nil }
     func belongs(to day: UsageDay) -> Bool {
         guard let date = timestamp, date >= day.date && date < day.end else { return false }
@@ -67,6 +72,8 @@ struct TranscriptUsageSummary: Sendable {
     var expensiveRequests: [TranscriptRequest] = []
     var reported = TokenUsage.zero
     var included = TokenUsage.zero
+    var backgroundUsage = TokenUsage.zero
+    var hasDistributedBackground = false
     var totalReasoningTokens: Int64 = 0
     var includedReasoningTokens: Int64 = 0
     var tools: [TranscriptToolSummary] = []
@@ -74,8 +81,9 @@ struct TranscriptUsageSummary: Sendable {
     var unknownDates = 0
     var selectedDay: UsageDay?
 
-    init(transcript: SessionTranscript, day: UsageDay?, policy: ModelExclusionPolicy) {
+    init(transcript rawTranscript: SessionTranscript, day: UsageDay?, policy: ModelExclusionPolicy) {
         self.selectedDay = day
+        let transcript = day.map { ClaudeSessionAccounting.distributed(rawTranscript, timezone: $0.timezone) } ?? rawTranscript
         unknownDates = transcript.requests.filter { $0.timestamp == nil && !$0.isReplay }.count
         requests = transcript.requests.filter { request in
             guard !request.isReplay else { return false }
@@ -89,6 +97,10 @@ struct TranscriptUsageSummary: Sendable {
         }
         for request in requests {
             reported = reported + request.usage
+            if request.isSupplemental {
+                backgroundUsage = backgroundUsage + request.usage
+                if request.isDistributedSupplemental { hasDistributedBackground = true }
+            }
             totalReasoningTokens += request.reasoning
             if policy.includes(request.modelForAccounting) {
                 included = included + request.usage

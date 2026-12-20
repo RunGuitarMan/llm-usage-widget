@@ -16,7 +16,7 @@ enum ClaudeSessionAccounting {
 
     private struct Total: Equatable {
         var input: Int64 = 0, output: Int64 = 0, read: Int64 = 0, write: Int64 = 0, cost: Double = 0
-        var splitKnown = false, write5m: Int64 = 0, write1h: Int64 = 0
+        var splitKnown = false, write5m: Int64 = 0, write1h: Int64 = 0, hasWebSearch = false
         static func - (lhs: Total, rhs: Total) -> Total {
             let remWrite = lhs.write - rhs.write
             let rem5m = lhs.write5m - rhs.write5m
@@ -24,7 +24,8 @@ enum ClaudeSessionAccounting {
             let validSplit = lhs.splitKnown && rhs.splitKnown && rem5m >= 0 && rem1h >= 0 && rem5m + rem1h == remWrite
             return .init(input: lhs.input - rhs.input, output: lhs.output - rhs.output, read: lhs.read - rhs.read,
                          write: remWrite, cost: lhs.cost - rhs.cost,
-                         splitKnown: validSplit, write5m: validSplit ? rem5m : 0, write1h: validSplit ? rem1h : 0)
+                         splitKnown: validSplit, write5m: validSplit ? rem5m : 0, write1h: validSplit ? rem1h : 0,
+                         hasWebSearch: lhs.hasWebSearch || rhs.hasWebSearch)
         }
         var isNonNegative: Bool { input >= 0 && output >= 0 && read >= 0 && write >= 0 && cost >= -1e-9 }
         var isEmpty: Bool { input == 0 && output == 0 && read == 0 && write == 0 }
@@ -166,7 +167,10 @@ enum ClaudeSessionAccounting {
         var proposals: [TranscriptRequest] = []
         var coverage: [ClaudeAccountingCoverage] = []
         var accepted = false
+        var segmentCounter = 0
         for (record, row) in snapshotRows {
+            let currentSegmentIndex = segmentCounter
+            segmentCounter += 1
             var snapshot = Snapshot(sequence: record.sequence, origin: record.origin, explicit: TranscriptJSON.date(row["timestamp"]))
             var parsed = row["sessionId"] as? String == session
             for (name, value) in TranscriptJSON.object(row["modelUsage"]) where parsed {
@@ -174,7 +178,7 @@ enum ClaudeSessionAccounting {
                 guard snapshot.totals[key] == nil,
                       let counts = TranscriptUsageParser.numbers(raw, keys: fields), counts.count == 4,
                       let splitCounts = TranscriptUsageParser.numbers(raw, keys: splitFields),
-                      let searches = raw["webSearchRequests"].flatMap(TranscriptUsageParser.number), searches == 0,
+                      let searches = raw["webSearchRequests"].flatMap(TranscriptUsageParser.number), searches >= 0,
                       let price = raw["costUSD"] as? NSNumber, CFGetTypeID(price) != CFBooleanGetTypeID(),
                       price.doubleValue.isFinite, price.doubleValue >= 0 else { parsed = false; break }
                 let writeTotal = counts[fields[2]]!
@@ -183,9 +187,13 @@ enum ClaudeSessionAccounting {
                 let w1 = splitCounts[splitFields[1], default: 0]
                 if hasExplicitSplit && w5 + w1 != writeTotal { parsed = false; break }
                 let splitKnown = writeTotal == 0 || hasExplicitSplit
+                // Web search charges are included in costUSD; require an explicit 5m/1h split (or zero cache write)
+                // so token accounting never guesses cache TTL from a search-inclusive dollar total.
+                if searches > 0 && !splitKnown { parsed = false; break }
                 snapshot.totals[key] = .init(input: counts[fields[0]]!, output: counts[fields[1]]!, read: counts[fields[3]]!,
                                              write: writeTotal, cost: price.doubleValue,
-                                             splitKnown: splitKnown, write5m: splitKnown ? w5 : 0, write1h: splitKnown ? w1 : 0)
+                                             splitKnown: splitKnown, write5m: splitKnown ? w5 : 0, write1h: splitKnown ? w1 : 0,
+                                             hasWebSearch: searches > 0)
                 snapshot.names[key] = name
             }
             // A foreign or malformed total is not evidence of a segment boundary.
@@ -248,6 +256,7 @@ enum ClaudeSessionAccounting {
             let start = previous?.boundary
             let models = Set(snapshot.totals.keys).union(observed.keys)
             if let remainder {
+                let allSegmentIDs = segment.map { original.requests[$0].id }
                 for key in remainder.keys.sorted() {
                     let value = remainder[key]!
                     guard !value.isEmpty else { continue }
@@ -262,7 +271,9 @@ enum ClaudeSessionAccounting {
                             "cache_read_input_tokens": value.read, "cache_creation_input_tokens": value.write], cacheCreation: cacheCreation),
                         usage: .init(input: value.input, output: value.output, cacheCreate: value.write, cacheRead: value.read, costIsIncomplete: true),
                         sequence: record.sequence, accountingIntervalStart: first, accountingIntervalEnd: last,
-                        snapshotCost: value.cost, snapshotCoveredIDs: shared))
+                        snapshotCost: value.hasWebSearch ? nil : value.cost, snapshotCoveredIDs: shared,
+                        snapshotAllSegmentIDs: allSegmentIDs, coverageSegmentIndex: currentSegmentIndex,
+                        supplementalSpanStart: first, supplementalSpanEnd: last))
                 }
             }
             let isCovered = remainder != nil && valid
@@ -276,7 +287,7 @@ enum ClaudeSessionAccounting {
                 let dates = segment.compactMap { original.requests[$0].timestamp }
                 if dates.isEmpty { result.markUsageUncertain(at: nil) } else { for day in Set(dates) { result.markUsageUncertain(at: day) } }
             }
-            coverage += models.sorted().map { .init(model: $0, through: snapshot.boundary, until: snapshot.explicit ?? snapshot.until, start: start, covered: isCovered) }
+            coverage += models.sorted().map { .init(model: $0, through: snapshot.boundary, until: snapshot.explicit ?? snapshot.until, start: start, covered: isCovered, segmentIndex: currentSegmentIndex) }
             assigned.formUnion(segment)
             // Later totals are compared with this one even when this segment is
             // unexplained, e.g. a counter restarted inside it.
@@ -325,6 +336,195 @@ enum ClaudeSessionAccounting {
             let notice = L10n.text("Для записи кэша без разбивки TTL применена ставка 5 минут.")
             if !transcript.notices.contains(notice) { transcript.notices.append(notice) }
         }
+    }
+
+    static func distributed(_ transcript: SessionTranscript, timezone: String) -> SessionTranscript {
+        let needsDistribution = transcript.requests.contains { req in
+            guard req.isSupplemental, let start = req.accountingIntervalStart,
+                  let end = req.accountingIntervalEnd ?? req.timestamp else { return false }
+            return UsageDay(date: start, timezone: timezone) != UsageDay(date: end, timezone: timezone)
+        }
+        guard needsDistribution else { return transcript }
+        var copy = transcript
+        distributeRemainders(&copy, timezone: timezone)
+        return copy
+    }
+
+    /// Partition multi-day cumulative `cost-state` remainders proportionally across
+    /// the segment's active days in `timezone`, conserving 100% of every token bucket.
+    static func distributeRemainders(_ transcript: inout SessionTranscript, timezone: String) {
+        let byID = Dictionary(transcript.requests.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var updated: [TranscriptRequest] = []
+        updated.reserveCapacity(transcript.requests.count + 4)
+
+        func activityWeight(_ req: TranscriptRequest) -> Double {
+            20.0 * Double(max(0, req.usage.input))
+                + 100.0 * Double(max(0, req.usage.output))
+                + 25.0 * Double(max(0, req.usage.cacheCreate))
+                + Double(max(0, req.usage.cacheRead))
+                + 1.0
+        }
+
+        func partition(_ total: Int64, weights: [Double]) -> [Int64] {
+            guard !weights.isEmpty else { return [] }
+            guard total > 0, weights.count > 1 else {
+                var single = [Int64](repeating: 0, count: weights.count)
+                if !single.isEmpty { single[0] = max(0, total) }
+                return single
+            }
+            let sumWeights = weights.reduce(0, +)
+            guard sumWeights > 0, sumWeights.isFinite else {
+                var even = [Int64](repeating: total / Int64(weights.count), count: weights.count)
+                let rem = Int(total % Int64(weights.count))
+                for i in 0..<rem { even[weights.count - 1 - i] += 1 }
+                return even
+            }
+            var parts = [Int64](repeating: 0, count: weights.count)
+            var fractions: [(index: Int, frac: Double, weight: Double)] = []
+            fractions.reserveCapacity(weights.count)
+            var assigned: Int64 = 0
+            for (index, weight) in weights.enumerated() {
+                let exact = Double(total) * (weight / sumWeights)
+                let whole = min(total - assigned, max(0, Int64(floor(exact))))
+                parts[index] = whole
+                assigned += whole
+                fractions.append((index, exact - Double(whole), weight))
+            }
+            let leftover = Int(max(0, total - assigned))
+            if leftover > 0 {
+                let order = fractions.sorted { a, b in
+                    if abs(a.frac - b.frac) > 1e-12 { return a.frac > b.frac }
+                    if abs(a.weight - b.weight) > 1e-12 { return a.weight > b.weight }
+                    return a.index > b.index
+                }
+                for item in order.prefix(min(leftover, order.count)) {
+                    parts[item.index] += 1
+                }
+            }
+            return parts
+        }
+
+        for request in transcript.requests {
+            guard request.isSupplemental,
+                  let start = request.accountingIntervalStart,
+                  let end = request.accountingIntervalEnd ?? request.timestamp else {
+                updated.append(request)
+                continue
+            }
+            guard request.usage.total > 0 else { continue }
+            let startDay = UsageDay(date: start, timezone: timezone)
+            let endDay = UsageDay(date: end, timezone: timezone)
+            guard startDay != endDay else {
+                updated.append(request)
+                continue
+            }
+
+            let sameModelObserved: [TranscriptRequest] = request.snapshotCoveredIDs.compactMap { byID[$0] }.filter {
+                !$0.isReplay && !$0.isSupplemental && $0.timestamp != nil && ($0.usage.total > 0 || $0.countersUnknown)
+            } + transcript.requests.filter {
+                !$0.isReplay && !$0.isSupplemental && $0.telemetryRecovery == "added"
+                    && $0.coverageSegmentIndex != nil && $0.coverageSegmentIndex == request.coverageSegmentIndex
+                    && ClaudeTelemetryReconciler.modelsAgree($0.model, request.model)
+                    && $0.timestamp != nil
+            }
+            let anyModelObserved: [TranscriptRequest] = sameModelObserved.isEmpty
+                ? request.snapshotAllSegmentIDs.compactMap { byID[$0] }.filter {
+                    !$0.isReplay && !$0.isSupplemental && $0.timestamp != nil && ($0.usage.total > 0 || $0.countersUnknown)
+                }
+                : sameModelObserved
+
+            struct DayBucket {
+                var day: UsageDay
+                var weight: Double
+                var representativeDate: Date
+            }
+
+            let buckets: [DayBucket]
+            if !anyModelObserved.isEmpty {
+                var grouped: [UsageDay: (weight: Double, maxDate: Date)] = [:]
+                for obs in anyModelObserved {
+                    guard let ts = obs.timestamp else { continue }
+                    let d = UsageDay(date: ts, timezone: timezone)
+                    let w = activityWeight(obs)
+                    if let existing = grouped[d] {
+                        grouped[d] = (existing.weight + w, max(existing.maxDate, ts))
+                    } else {
+                        grouped[d] = (w, ts)
+                    }
+                }
+                buckets = grouped.keys.sorted { $0.date < $1.date }.map { day in
+                    let entry = grouped[day]!
+                    return DayBucket(day: day, weight: entry.weight, representativeDate: entry.maxDate)
+                }
+            } else {
+                var days: [UsageDay] = []
+                var cursor = startDay
+                while cursor.date <= endDay.date && days.count < 366 {
+                    days.append(cursor)
+                    let next = cursor.adding(days: 1)
+                    if next.date <= cursor.date { break }
+                    cursor = next
+                }
+                if days.isEmpty { days = [startDay, endDay] }
+                buckets = days.map { day in
+                    let clamped = min(max(start, day.date), day.end.addingTimeInterval(-0.001))
+                    return DayBucket(day: day, weight: 1.0, representativeDate: clamped)
+                }
+            }
+
+            if buckets.count == 1 {
+                var single = request
+                let b = buckets[0]
+                single.timestamp = b.representativeDate
+                single.accountingIntervalStart = b.day.date
+                single.accountingIntervalEnd = b.representativeDate
+                single.isDistributedSupplemental = false
+                single.supplementalSpanStart = request.supplementalSpanStart ?? start
+                single.supplementalSpanEnd = request.supplementalSpanEnd ?? end
+                updated.append(single)
+                continue
+            }
+
+            let weights = buckets.map(\.weight)
+            let sumWeights = max(1e-12, weights.reduce(0, +))
+            let inputs = partition(request.usage.input, weights: weights)
+            let outputs = partition(request.usage.output, weights: weights)
+            let reads = partition(request.usage.cacheRead, weights: weights)
+            let writeTotal = request.usage.cacheCreate
+            let hasExplicitSplit = writeTotal > 0 && request.billing.cacheCreation.values.reduce(0, +) == writeTotal
+            let writes5m = hasExplicitSplit ? partition(request.billing.cacheCreation["ephemeral_5m_input_tokens", default: 0], weights: weights) : []
+            let writes1h = hasExplicitSplit ? partition(request.billing.cacheCreation["ephemeral_1h_input_tokens", default: 0], weights: weights) : []
+            let writes = hasExplicitSplit
+                ? zip(writes5m, writes1h).map(+)
+                : partition(writeTotal, weights: weights)
+
+            for (idx, bucket) in buckets.enumerated() {
+                let inp = inputs[idx], out = outputs[idx], rd = reads[idx], wr = writes[idx]
+                guard inp + out + rd + wr > 0 else { continue }
+                var slice = request
+                slice.id = "\(request.id)-day-\(bucket.day.key)"
+                slice.timestamp = bucket.representativeDate
+                slice.accountingIntervalStart = bucket.day.date
+                slice.accountingIntervalEnd = bucket.representativeDate
+                slice.isDistributedSupplemental = true
+                slice.supplementalSpanStart = request.supplementalSpanStart ?? start
+                slice.supplementalSpanEnd = request.supplementalSpanEnd ?? end
+                let cacheCreation: [String: Int64] = (wr > 0 && hasExplicitSplit)
+                    ? ["ephemeral_5m_input_tokens": writes5m[idx], "ephemeral_1h_input_tokens": writes1h[idx]]
+                    : [:]
+                slice.billing = .init(tokens: [
+                    "input_tokens": inp,
+                    "output_tokens": out,
+                    "cache_read_input_tokens": rd,
+                    "cache_creation_input_tokens": wr
+                ], speed: request.billing.speed, cacheCreation: cacheCreation)
+                let sliceCost = request.priced ? request.usage.cost * (bucket.weight / sumWeights) : 0
+                slice.usage = .init(input: inp, output: out, cacheCreate: wr, cacheRead: rd,
+                                    cost: sliceCost, costIsIncomplete: request.priced ? request.usage.costIsIncomplete : true)
+                updated.append(slice)
+            }
+        }
+        transcript.requests = updated
     }
 }
 

@@ -63,11 +63,67 @@ struct UsageRefreshFailure: Codable, Equatable, Sendable {
     var legacyMessage: String? = nil
 }
 
+struct SessionCostDiagnostic: Codable, Equatable, Sendable, Identifiable {
+    var sessionShortID: String
+    var sourceID: String
+    var reason: UsageCostReason
+    var models: [String] = []
+    var unpricedTokens: Int64 = 0
+    var missingCounterRequests: Int = 0
+    var countedCost: Double = 0
+
+    var id: String { "\(sourceID):\(sessionShortID):\(reason.rawValue):\(models.joined(separator: ","))" }
+
+    func localizedSummary(language: InterfaceLanguage? = nil) -> String {
+        let source = UsageSource.label(sourceID, language: language)
+        let prefix = sessionShortID.isEmpty ? source : "\(source) · \(sessionShortID)"
+        let counted = UsageFormat.cost(countedCost, language: language)
+        let modelsText = models.joined(separator: ", ")
+        switch reason {
+        case .missingPrice:
+            if !modelsText.isEmpty && unpricedTokens > 0 {
+                let tok = UsageFormat.tokens(unpricedTokens, language: language)
+                return L10n.text("\(prefix): нет тарифа для \(modelsText) — не оценено \(tok) токенов (учтено \(counted)).", language: language)
+            } else if !modelsText.isEmpty {
+                return L10n.text("\(prefix): нет тарифа для \(modelsText) (учтено \(counted)).", language: language)
+            } else if unpricedTokens > 0 {
+                let tok = UsageFormat.tokens(unpricedTokens, language: language)
+                return L10n.text("\(prefix): не удалось определить модель или тариф для \(tok) токенов (учтено \(counted)).", language: language)
+            }
+            return L10n.text("\(prefix): для части запросов не найден тариф (учтено \(counted)).", language: language)
+        case .countersMissing:
+            if missingCounterRequests > 0 {
+                return L10n.text("\(prefix): учтено \(counted); ещё для \(missingCounterRequests) вызовов субагента Claude Code пока не записал итоговые счётчики.", language: language)
+            }
+            return L10n.text("\(prefix): учтено \(counted); часть вызовов субагента ожидает итоговых счётчиков Claude Code.", language: language)
+        case .telemetryAmbiguous:
+            return L10n.text("\(prefix): учтено \(counted); часть API-событий телеметрии не удалось однозначно сопоставить с журналом.", language: language)
+        case .telemetryUnavailable:
+            return L10n.text("\(prefix): локальная телеметрия недоступна (учтено \(counted)).", language: language)
+        case .sourceUnavailable:
+            return L10n.text("\(prefix): не удалось прочитать файл журнала сессии (сохранено \(counted)).", language: language)
+        case .sourceTooLarge:
+            return L10n.text("\(prefix): журнал сессии превышает лимит размера (сохранено \(counted)).", language: language)
+        case .ambiguousSource:
+            return L10n.text("\(prefix): найдено несколько файлов журнала с одним ID (сохранено \(counted)).", language: language)
+        case .sourceMismatch:
+            return L10n.text("\(prefix): счётчики журнала расходятся с отчётом (сохранено \(counted)).", language: language)
+        case .sourceIncomplete:
+            return L10n.text("\(prefix): в журнале есть неполные или противоречивые записи расхода (учтено \(counted)).", language: language)
+        case .calculationFailed:
+            return L10n.text("\(prefix): ошибка пересчёта дополнительных расходов (сохранено \(counted)).", language: language)
+        case .dayBoundary:
+            return L10n.text("\(prefix): часть общих расходов пересекает границу суток (учтено \(counted)).", language: language)
+        }
+    }
+}
+
 struct UsageCostIssue: Codable, Equatable, Sendable {
     var day: UsageDay
     var capturedAt: Date
     var models: [String]
     var reasons: [UsageCostReason]? = nil
+    var diagnostics: [SessionCostDiagnostic]? = nil
 
     init?(snapshot: UsageSnapshot) {
         guard snapshot.totals.costIsIncomplete == true else { return nil }
@@ -79,6 +135,8 @@ struct UsageCostIssue: Codable, Equatable, Sendable {
                 return parts.isEmpty ? session.models : parts.map(\.id)
             })).filter { !$0.isEmpty }.sorted()
         reasons = snapshot.costReasons
+        let collected = Array(snapshot.sessions.flatMap(\.visibleCostDiagnostics).prefix(32))
+        diagnostics = collected.isEmpty ? nil : collected
     }
 }
 
@@ -106,6 +164,7 @@ struct UsageProblem: Codable, Equatable, Identifiable, Sendable {
     var models: [String] = []
     var missingDays: [UsageDay] = []
     var costReasons: [UsageCostReason]? = nil
+    var costDiagnostics: [SessionCostDiagnostic]? = nil
     var id: String { reference.id }
     var title: String { localizedTitle(language: nil) }
     func localizedTitle(language: InterfaceLanguage?) -> String {
@@ -134,6 +193,7 @@ struct UsageProblem: Codable, Equatable, Identifiable, Sendable {
         stable.lastSuccess = nil; stable.attemptedAt = nil
         stable.models = models.sorted()
         stable.costReasons = costReasons?.sorted { $0.rawValue < $1.rawValue }
+        stable.costDiagnostics = nil
         return (try? encoder.encode(stable).base64EncodedString()) ?? id
     }
 }
@@ -192,10 +252,12 @@ enum UsageHealth {
         if let snapshot, let cost = UsageCostIssue(snapshot: snapshot) { costs.insert(cost, at: 0) }
         for cost in costs {
             result.append(.init(reference: .init(kind: .cost, day: cost.day), lastSuccess: cost.capturedAt,
-                                attemptedAt: cost.capturedAt, models: cost.models, costReasons: cost.reasons))
+                                attemptedAt: cost.capturedAt, models: cost.models, costReasons: cost.reasons,
+                                costDiagnostics: cost.diagnostics))
         }
         if let history {
-            for total in history.days where total.usage.costIsIncomplete == true && total.day != snapshot?.day {
+            for total in history.days where total.usage.costIsIncomplete == true && total.day != snapshot?.day
+                && (context == nil || total.engineID == context?.engineID) {
                 result.append(.init(reference: .init(kind: .cost, day: total.day), lastSuccess: total.capturedAt,
                                     attemptedAt: total.capturedAt,
                                     models: total.usageComponents?.filter { $0.reportedUsage.costIsIncomplete == true }.flatMap(\.models) ?? [],
@@ -228,5 +290,16 @@ enum UsageHealth {
         guard let first = problems.first else { return L10n.text("Проблем не обнаружено", language: language) }
         let title = first.localizedTitle(language: language)
         return problems.count == 1 ? title : L10n.text("\(title) · ещё \(problems.count - 1)", language: language)
+    }
+
+    static func widgetDestination(isSmallFamily: Bool, hasSnapshot: Bool, hasHistory: Bool,
+                                  sessionsDay: UsageDay?, isSessionsVariant: Bool,
+                                  problems: [UsageProblem]) -> UsageRoute {
+        if !hasSnapshot, let first = problems.first { return .problem(first.reference) }
+        if isSmallFamily, let urgent = problems.first(where: { !$0.isInformational }) {
+            return .problem(urgent.reference)
+        }
+        if !hasSnapshot && !hasHistory { return .settings }
+        return isSessionsVariant ? (sessionsDay.map { .datedSessions($0) } ?? .sessions) : .overview
     }
 }

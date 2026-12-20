@@ -84,6 +84,23 @@ struct ModelUsage: Codable, Equatable, Identifiable, Sendable {
     var usage: TokenUsage
 }
 
+struct SessionBackgroundAllocation: Codable, Equatable, Sendable {
+    var model: String
+    var tokens: Int64
+    var cost: Double
+    var isDistributedAcrossDays: Bool
+    var spanStart: Date? = nil
+    var spanEnd: Date? = nil
+}
+
+struct SessionBackgroundSummary: Equatable, Sendable {
+    var tokens: Int64
+    var cost: Double
+    var isDistributedAcrossDays: Bool
+    var spanStart: Date?
+    var spanEnd: Date?
+}
+
 struct UsageSession: Codable, Equatable, Identifiable, Sendable {
     var id: String
     var models: [String]
@@ -96,6 +113,49 @@ struct UsageSession: Codable, Equatable, Identifiable, Sendable {
     var originalID: String? = nil
     var reasoningOutputTokens: Int64? = nil
     var costReasons: [UsageCostReason]? = nil
+    var backgroundAllocations: [SessionBackgroundAllocation]? = nil
+    var costDiagnostics: [SessionCostDiagnostic]? = nil
+
+    private var excludedBreakdownModels: Set<String> {
+        Set(modelBreakdowns.filter { $0.usage.total == 0 && $0.usage.cost == 0 && ($0.usage.reported.total > 0 || $0.usage.reported.cost > 0) }.map(\.id))
+    }
+
+    private var isCompletelyExcluded: Bool {
+        usage.total == 0 && usage.cost == 0 && usage.costIsIncomplete != true
+            && (usage.reported.total > 0 || usage.reported.cost > 0 || usage.reported.costIsIncomplete == true)
+    }
+
+    var visibleBackgroundSummary: SessionBackgroundSummary? {
+        guard !isCompletelyExcluded, let allocations = backgroundAllocations, !allocations.isEmpty else { return nil }
+        let excluded = excludedBreakdownModels
+        let active = allocations.filter { !excluded.contains($0.model) && ($0.tokens > 0 || $0.cost > 0) }
+        guard !active.isEmpty else { return nil }
+        return SessionBackgroundSummary(
+            tokens: active.reduce(Int64(0)) { $0 + max(0, $1.tokens) },
+            cost: active.reduce(0.0) { $0 + max(0, $1.cost) },
+            isDistributedAcrossDays: active.contains(where: \.isDistributedAcrossDays),
+            spanStart: active.compactMap(\.spanStart).min(),
+            spanEnd: active.compactMap(\.spanEnd).max()
+        )
+    }
+
+    var visibleCostDiagnostics: [SessionCostDiagnostic] {
+        guard usage.costIsIncomplete == true, !isCompletelyExcluded, let diagnostics = costDiagnostics, !diagnostics.isEmpty else { return [] }
+        let excluded = excludedBreakdownModels
+        return diagnostics.compactMap { item in
+            if !item.models.isEmpty {
+                let remaining = item.models.filter { !excluded.contains($0) }
+                guard !remaining.isEmpty else { return nil }
+                var copy = item
+                copy.models = remaining
+                copy.countedCost = usage.cost
+                return copy
+            }
+            var copy = item
+            copy.countedCost = usage.cost
+            return copy
+        }
+    }
 
     var sourceID: String { agent ?? "claude" }
     var sourceLabel: String { UsageSource.label(sourceID) }
@@ -315,6 +375,12 @@ struct UsageSnapshot: Codable, Equatable, Sendable {
     var costReasons: [UsageCostReason] {
         Array(Set(sessions.filter { $0.usage.costIsIncomplete == true }.flatMap { $0.costReasons ?? [] }))
             .sorted { $0.rawValue < $1.rawValue }
+    }
+    var distributedBackgroundCost: Double {
+        sessions.reduce(0.0) { acc, session in
+            guard let bg = session.visibleBackgroundSummary, bg.isDistributedAcrossDays else { return acc }
+            return acc + bg.cost
+        }
     }
     var topModel: String { modelSummaries.first?.id ?? "—" }
     var sortedSessions: [UsageSession] { SessionSort.tokens.sorted(sessions) }
