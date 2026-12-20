@@ -62,6 +62,7 @@ struct SessionChatView: View {
     @State private var selectedFile: URL?
     @State private var showInfo = false
     @State private var expandedTools: Set<String> = []
+    @State private var expandedThinking: Set<String> = []
     @State private var scope: TranscriptScope = .session
     @State private var view: TranscriptAnalysisTab = .chat
     @State private var jumpID: String?
@@ -127,8 +128,9 @@ struct SessionChatView: View {
         .onAppear {
             guard let kind = ManualReviewController.active?.chatKind else { return }
             view = kind == "expensive" ? .expensive : kind == "analytics" ? .tools : .chat
-            filter = ["errors", "service-errors"].contains(kind) ? .errors : kind == "tools" ? .tools : .all
+            filter = ["errors", "service-errors"].contains(kind) ? .errors : kind == "tools" ? .tools : kind == "thinking" ? .thinking : .all
             expandedTools = kind == "tools" ? ["3", "4", "7"] : []
+            expandedThinking = []
             search = kind == "search" ? "поиск" : ""
             showInfo = kind == "info"
             scope = .session
@@ -256,6 +258,20 @@ struct SessionChatView: View {
                         .foregroundStyle(filter == .all ? Color.secondary : Color.accentColor).frame(width: 24, height: 24)
                 }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                     .help(L10n.text("Фильтр событий")).accessibilityLabel(L10n.text("Фильтр событий"))
+                let thinkings = Set(rows.flatMap(\.events).filter { $0.kind == .thinking || $0.thinking != nil }.map(\.id))
+                if !thinkings.isEmpty {
+                    let allThinkingExpanded = thinkings.isSubset(of: expandedThinking)
+                    Button {
+                        if allThinkingExpanded { expandedThinking.subtract(thinkings) } else { expandedThinking.formUnion(thinkings) }
+                    } label: {
+                        Image(systemName: allThinkingExpanded ? "brain.fill" : "brain")
+                            .foregroundStyle(allThinkingExpanded ? Color.indigo : Color.secondary)
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.borderless)
+                    .help(allThinkingExpanded ? L10n.text("Свернуть размышления") : L10n.text("Развернуть размышления"))
+                    .accessibilityLabel(allThinkingExpanded ? L10n.text("Свернуть размышления") : L10n.text("Развернуть размышления"))
+                }
                 let tools = Set(rows.flatMap(\.events).filter { $0.kind == .tool }.map(\.id))
                 let expanded = !tools.isEmpty && tools.isSubset(of: expandedTools)
                 Button {
@@ -270,7 +286,10 @@ struct SessionChatView: View {
 
     private func navigate(to id: String) {
         search = ""; filter = .all; view = .chat; jumpID = id
-        if reader.transcript?.events.first(where: { $0.id == id })?.kind == .tool { expandedTools.insert(id) }
+        if let target = reader.transcript?.events.first(where: { $0.id == id }) {
+            if target.kind == .tool { expandedTools.insert(id) }
+            if target.kind == .thinking { expandedThinking.insert(id) }
+        }
     }
 
     private var timeline: some View {
@@ -289,10 +308,11 @@ struct SessionChatView: View {
                         if rows.isEmpty {
                             EmptyUsageView(title: !search.isEmpty ? L10n.text("Совпадений нет")
                                 : filter == .errors ? L10n.text("Ошибок не найдено")
+                                : filter == .thinking ? L10n.text("Размышлений не найдено")
                                 : filter == .tools ? L10n.text("Вызовов не найдено") : L10n.text("Нет сообщений для показа"),
                                 message: !search.isEmpty ? L10n.text("Попробуйте другое слово или часть команды.")
                                 : filter == .all ? L10n.text("Откройте служебные события в меню, чтобы изучить доступные записи.") : "",
-                                symbol: filter == .errors && search.isEmpty ? "checkmark.circle" : "magnifyingglass")
+                                symbol: filter == .errors && search.isEmpty ? "checkmark.circle" : filter == .thinking && search.isEmpty ? "brain" : "magnifyingglass")
                         }
                         ForEach(rows) { row in
                             if row.isContext {
@@ -304,7 +324,8 @@ struct SessionChatView: View {
                                                              query: search, copy: copy) { title, text, monospaced in
                                             reading = .init(title: title, text: text, monospaced: monospaced)
                                         }
-                                    } else if event.kind == .tool { toolRow(event) }
+                                    } else if event.kind == .thinking { thinkingRow(event) }
+                                    else if event.kind == .tool { toolRow(event) }
                                     else { messageRow(event) }
                                 }.id(event.id)
                             }
@@ -344,6 +365,13 @@ struct SessionChatView: View {
                 if !search.isEmpty || filter == .errors {
                     expandedTools.formUnion(rows.flatMap(\.events).filter { $0.kind == .tool }.map(\.id))
                 }
+                if !search.isEmpty {
+                    let matchingThinking = rows.flatMap(\.events).filter {
+                        ($0.thinking?.text.localizedCaseInsensitiveContains(search) == true)
+                            || ($0.effort?.localizedCaseInsensitiveContains(search) == true)
+                    }.map(\.id)
+                    expandedThinking.formUnion(matchingThinking)
+                }
                 if let jumpID, rows.contains(where: { $0.id == jumpID }) {
                     timelinePosition = jumpID
                     self.jumpID = nil
@@ -357,21 +385,78 @@ struct SessionChatView: View {
         }
     }
 
+    private func resolvedModel(for event: TranscriptEvent) -> String? {
+        let candidate = event.model ?? event.requestIDs.compactMap { results.value.requestsByID[$0]?.model }.first
+        guard let candidate, !candidate.isEmpty else { return nil }
+        return candidate
+    }
+
+    private func resolvedEffort(for event: TranscriptEvent, model: String?) -> String? {
+        event.effort
+            ?? event.requestIDs.compactMap { results.value.requestsByID[$0]?.effort }.first
+            ?? TranscriptEffort.fromModel(model)
+    }
+
+    private func thinkingBinding(for id: String) -> Binding<Bool> {
+        Binding(
+            get: { expandedThinking.contains(id) },
+            set: { if $0 { expandedThinking.insert(id) } else { expandedThinking.remove(id) } }
+        )
+    }
+
+    private func openReading(title: String, text: String, monospaced: Bool) {
+        reading = .init(title: title, text: text, monospaced: monospaced)
+    }
+
+    @ViewBuilder
+    private func thinkingRow(_ event: TranscriptEvent) -> some View {
+        if let thinking = event.thinking {
+            let model = resolvedModel(for: event)
+            let effort = resolvedEffort(for: event, model: model)
+            VStack(alignment: .leading, spacing: 6) {
+                TranscriptThinkingCard(
+                    event: event,
+                    thinking: thinking,
+                    model: model,
+                    effort: effort,
+                    timestamp: event.timestamp.map(time),
+                    standalone: true,
+                    query: search,
+                    isExpanded: thinkingBinding(for: event.id),
+                    copy: copy,
+                    open: openReading
+                )
+                if !event.requestIDs.isEmpty {
+                    usageLine(event).padding(.horizontal, 4)
+                }
+            }
+        }
+    }
+
     private func messageRow(_ event: TranscriptEvent) -> some View {
         let isUser = event.kind == .user
         let preview = TranscriptTextPreview(event.text)
+        let model = isUser ? nil : resolvedModel(for: event)
+        let effort = isUser ? nil : resolvedEffort(for: event, model: model)
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Image(systemName: isUser ? "person.fill" : "sparkle")
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(isUser ? Color.secondary : UsageSource.color(session.sourceID))
                     .frame(width: 16, height: 16)
-                Text(event.isUsageOnly ? L10n.text("Обращение к модели") : isUser ? L10n.text("Вы") : session.sourceLabel).font(.system(size: 12, weight: .semibold))
-                if !isUser, let model = event.model ?? event.requestIDs.compactMap({ results.value.requestsByID[$0]?.model }).first {
-                    Text(model).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(model)
+                Text(event.isUsageOnly ? L10n.text("Обращение к модели") : isUser ? L10n.text("Вы") : session.sourceLabel)
+                    .font(.system(size: 12, weight: .semibold))
+                    .fixedSize()
+                if let model {
+                    TranscriptModelChip(model: model)
                 }
-                if let origin = event.origin { Text(origin).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1).help(origin) }
-                Spacer()
+                if let effort {
+                    TranscriptEffortBadge(effort: effort)
+                }
+                if let origin = event.origin {
+                    TranscriptSubagentChip(origin: origin)
+                }
+                Spacer(minLength: 4)
                 if let date = event.timestamp { Text(time(date)).font(.system(size: 10)).foregroundStyle(.secondary).fixedSize() }
                 Menu {
                     Button(L10n.text("Скопировать сообщение"), systemImage: "doc.on.doc") { copy(event.text) }
@@ -384,13 +469,30 @@ struct SessionChatView: View {
                 } label: { Image(systemName: "ellipsis").font(.system(size: 12)).foregroundStyle(.tertiary) }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help(L10n.text("Действия с сообщением")).accessibilityLabel(L10n.text("Действия с сообщением"))
             }
-            TranscriptMessageText(text: preview.text)
+            if !isUser, let thinking = event.thinking {
+                TranscriptThinkingCard(
+                    event: event,
+                    thinking: thinking,
+                    model: model,
+                    effort: effort,
+                    timestamp: nil,
+                    standalone: false,
+                    query: search,
+                    isExpanded: thinkingBinding(for: event.id),
+                    copy: copy,
+                    open: openReading
+                )
+            }
+            if !event.text.isEmpty {
+                TranscriptMessageText(text: preview.text)
+            }
             if preview.isTruncated {
                 Button(L10n.text("Читать полностью · \(UsageFormat.exact(Int64(event.text.count))) знаков")) {
                     reading = .init(title: event.title, text: event.text)
                 }.buttonStyle(.link).font(.system(size: 11))
             }
-            if !search.isEmpty && !preview.text.localizedCaseInsensitiveContains(search) {
+            if !search.isEmpty && !preview.text.localizedCaseInsensitiveContains(search)
+                && !(event.thinking?.text.localizedCaseInsensitiveContains(search) == true) {
                 Button(L10n.text("Совпадение в полном содержимом")) {
                     reading = .init(title: event.title, text: event.searchableText, monospaced: true)
                 }.buttonStyle(.link).font(.system(size: 11))
@@ -419,7 +521,23 @@ struct SessionChatView: View {
     }
 
     private func toolRow(_ event: TranscriptEvent) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let model = resolvedModel(for: event)
+        let effort = resolvedEffort(for: event, model: model)
+        return VStack(alignment: .leading, spacing: 10) {
+        if let thinking = event.thinking {
+            TranscriptThinkingCard(
+                event: event,
+                thinking: thinking,
+                model: model,
+                effort: effort,
+                timestamp: nil,
+                standalone: false,
+                query: search,
+                isExpanded: thinkingBinding(for: event.id),
+                copy: copy,
+                open: openReading
+            )
+        }
         DisclosureGroup(isExpanded: Binding(get: { expandedTools.contains(event.id) }, set: {
             if $0 { expandedTools.insert(event.id) } else { expandedTools.remove(event.id) }
         })) {
@@ -442,7 +560,13 @@ struct SessionChatView: View {
             }.font(.system(size: 12))
         }
         .disclosureGroupStyle(WholeRowDisclosureStyle())
-        if let origin = event.origin { Text(origin).font(.system(size: 10)).foregroundStyle(.secondary) }
+        if model != nil || effort != nil || event.origin != nil {
+            HStack(spacing: 6) {
+                if let model { TranscriptModelChip(model: model) }
+                if let effort { TranscriptEffortBadge(effort: effort) }
+                if let origin = event.origin { TranscriptSubagentChip(origin: origin) }
+            }
+        }
         usageLine(event)
         TranscriptTimingBadge(timing: event.timing, kind: .tool, timezone: timezone)
         }
@@ -495,10 +619,20 @@ struct SessionChatView: View {
             let messages = visible.filter { $0.isMessage && !$0.isUsageOnly }.count
             let actions = visible.filter { $0.kind == .tool && !$0.isToolResultOnly }.count
             let services = visible.filter { $0.service != nil }.count
-            Text(search.isEmpty
-                 ? (messages == 0 && actions == 0 && services > 0 ? L10n.text("Событий: \(services)")
-                    : "\(L10n.count(messages, .messages)) · \(L10n.count(actions, .actions))")
-                 : L10n.text("Найдено: \(results.value.eventCount)"))
+            let thinkings = visible.filter { $0.kind == .thinking || $0.thinking != nil }.count
+            let summaryText: String = {
+                if !search.isEmpty { return L10n.text("Найдено: \(results.value.eventCount)") }
+                if messages == 0 && actions == 0 && services > 0 && thinkings == 0 {
+                    return L10n.text("Событий: \(services)")
+                }
+                if messages == 0 && actions == 0 && thinkings > 0 {
+                    return L10n.text("Размышлений: \(thinkings)")
+                }
+                var parts = ["\(L10n.count(messages, .messages))", "\(L10n.count(actions, .actions))"]
+                if thinkings > 0 { parts.append(L10n.text("Размышлений: \(thinkings)")) }
+                return parts.joined(separator: " · ")
+            }()
+            Text(summaryText)
                 .font(.system(size: 10))
             Spacer()
             if reader.isLoading || results.isSearching { ProgressView().controlSize(.mini) }
@@ -792,21 +926,56 @@ enum TranscriptPreview {
         let time = UsageDay().date.addingTimeInterval(12 * 3600 + 40 * 60)
         var transcript = SessionTranscript(events: [
             .init(id: "1", kind: .user, title: L10n.text("Вы"), text: "Добавь поиск по сессиям. Хочу быстро находить нужный разговор по проекту или названию модели.", timestamp: time, raw: "{\"role\":\"user\",\"content\":\"Добавь поиск по сессиям\"}"),
-            .init(id: "2", kind: .assistant, title: L10n.text("Ответ"), text: "Посмотрю, как устроен список сессий, и добавлю поиск рядом с фильтрами. Он будет учитывать **проект, модель и ID сессии**.", timestamp: time.addingTimeInterval(8), raw: "{\"role\":\"assistant\"}"),
-            .init(id: "3", kind: .tool, title: "Read", input: "{\n  \"file_path\": \"LLMUsage/Sessions/SessionsView.swift\"\n}", output: "struct SessionsView: View {\n    @ObservedObject var store: UsageStore\n    @State private var search = \"\"\n}", timestamp: time.addingTimeInterval(12), callID: "toolu_01_read_sessions", hasResult: true, raw: "{\"type\":\"tool_use\",\"name\":\"Read\"}"),
-            .init(id: "4", kind: .tool, title: "Edit", input: "{\n  \"file_path\": \"LLMUsage/Sessions/SessionsView.swift\",\n  \"old_string\": \"@State private var search = \\\"\\\"\",\n  \"new_string\": \"@State private var query = \\\"\\\"\"\n}", output: "Файл обновлён.", timestamp: time.addingTimeInterval(19), callID: "toolu_02_edit_sessions", hasResult: true, raw: "{\"type\":\"tool_result\"}"),
-            .init(id: "7", kind: .tool, title: "Bash", input: "{\n  \"command\": \"swift test --filter SessionSearchTests\"\n}", output: "error: no tests found; create a target in the 'Tests' directory\nExit code: 1", timestamp: time.addingTimeInterval(24), callID: "toolu_03_test_sessions", isError: true, hasResult: true, raw: "{\"type\":\"tool_result\",\"is_error\":true,\"exit_code\":1}"),
-            .init(id: "5", kind: .assistant, title: L10n.text("Ответ"), text: "Готово. Поиск появился над списком сессий.\n\nМожно ввести часть названия проекта, модели или ID. Результаты обновляются сразу, а выбранная сортировка сохраняется.\n\nНажмите **⌘F**, чтобы перейти к поиску.", timestamp: time.addingTimeInterval(35), raw: "{\"role\":\"assistant\"}"),
+            .init(
+                id: "2",
+                kind: .assistant,
+                title: L10n.text("Ответ"),
+                text: "Посмотрю, как устроен список сессий, и добавлю поиск рядом с фильтрами. Он будет учитывать **проект, модель и ID сессии**.",
+                timestamp: time.addingTimeInterval(8),
+                model: "claude-opus-4-6",
+                effort: "high",
+                thinking: .init(
+                    text: "Проверим структуру SessionsView и существующие фильтры списка сессий. Поиск должен мгновенно фильтровать разговоры по названию проекта, модели и короткому ID без сброса выбранной сортировки.",
+                    tokens: 380,
+                    tokenSource: .recorded,
+                    outputTokens: 620,
+                    durationSeconds: 4.2
+                ),
+                raw: "{\"role\":\"assistant\",\"model\":\"claude-opus-4-6\",\"effort\":\"high\"}"
+            ),
+            .init(id: "3", kind: .tool, title: "Read", input: "{\n  \"file_path\": \"LLMUsage/Sessions/SessionsView.swift\"\n}", output: "struct SessionsView: View {\n    @ObservedObject var store: UsageStore\n    @State private var search = \"\"\n}", timestamp: time.addingTimeInterval(12), model: "claude-opus-4-6", effort: "high", callID: "toolu_01_read_sessions", hasResult: true, raw: "{\"type\":\"tool_use\",\"name\":\"Read\"}"),
+            .init(
+                id: "8",
+                kind: .thinking,
+                title: L10n.text("Размышление"),
+                timestamp: time.addingTimeInterval(17),
+                model: "claude-sonnet-4-6",
+                effort: "medium",
+                thinking: .init(
+                    text: "Файл прочитан. Обновлю состояние строки запроса в SessionsView и сразу запущу модульные тесты поиска, чтобы убедиться, что сборка проходит.",
+                    tokens: 190,
+                    tokenSource: .recorded,
+                    outputTokens: 920,
+                    durationSeconds: 2.1
+                ),
+                raw: "{\"type\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"perTurnEffort\":\"medium\",\"thinkingDurationMs\":2100}"
+            ),
+            .init(id: "4", kind: .tool, title: "Edit", input: "{\n  \"file_path\": \"LLMUsage/Sessions/SessionsView.swift\",\n  \"old_string\": \"@State private var search = \\\"\\\"\",\n  \"new_string\": \"@State private var query = \\\"\\\"\"\n}", output: "Файл обновлён.", timestamp: time.addingTimeInterval(19), model: "claude-sonnet-4-6", effort: "medium", callID: "toolu_02_edit_sessions", hasResult: true, raw: "{\"type\":\"tool_result\"}"),
+            .init(id: "7", kind: .tool, title: "Bash", input: "{\n  \"command\": \"swift test --filter SessionSearchTests\"\n}", output: "error: no tests found; create a target in the 'Tests' directory\nExit code: 1", timestamp: time.addingTimeInterval(24), model: "claude-sonnet-4-6", effort: "medium", callID: "toolu_03_test_sessions", isError: true, hasResult: true, raw: "{\"type\":\"tool_result\",\"is_error\":true,\"exit_code\":1}"),
+            .init(id: "5", kind: .assistant, title: L10n.text("Ответ"), text: "Готово. Поиск появился над списком сессий.\n\nМожно ввести часть названия проекта, модели или ID. Результаты обновляются сразу, а выбранная сортировка сохраняется.\n\nНажмите **⌘F**, чтобы перейти к поиску.", timestamp: time.addingTimeInterval(35), model: "claude-sonnet-4-6", effort: "low", raw: "{\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"effort\":\"low\"}"),
             .init(id: "6", kind: .context, title: L10n.text("Контекст запроса"), raw: "{\"model\":\"example\",\"cwd\":\"/example/project\"}")
         ])
         transcript.usageSupported = true
         transcript.requests = [
             .init(id: "demo-request-1", model: "claude-opus-4-6", timestamp: time.addingTimeInterval(8), eventIDs: ["2", "3"],
-                  billing: .init(tokens: [:]), usage: .init(input: 8400, output: 620, cacheCreate: 2300, cacheRead: 18400, cost: 0.083155), priced: true),
-            .init(id: "demo-request-2", model: "claude-sonnet-4-6", timestamp: time.addingTimeInterval(19), eventIDs: ["4", "7"],
-                  billing: .init(tokens: [:]), usage: .init(input: 5300, output: 920, cacheRead: 26800, cost: 0.03774), priced: true),
+                  billing: .init(tokens: [:]), usage: .init(input: 8400, output: 620, cacheCreate: 2300, cacheRead: 18400, cost: 0.083155),
+                  reasoning: 380, effort: "high", priced: true),
+            .init(id: "demo-request-2", model: "claude-sonnet-4-6", timestamp: time.addingTimeInterval(19), eventIDs: ["8", "4", "7"],
+                  billing: .init(tokens: [:]), usage: .init(input: 5300, output: 920, cacheRead: 26800, cost: 0.03774),
+                  reasoning: 190, effort: "medium", priced: true),
             .init(id: "demo-request-3", model: "claude-sonnet-4-6", timestamp: time.addingTimeInterval(35), eventIDs: ["5"],
-                  billing: .init(tokens: [:]), usage: .init(input: 920, output: 430, cacheRead: 31000, cost: 0.01851), priced: true)
+                  billing: .init(tokens: [:]), usage: .init(input: 920, output: 430, cacheRead: 31000, cost: 0.01851),
+                  reasoning: 0, effort: "low", priced: true)
         ]
         for index in transcript.events.indices {
             transcript.events[index].requestIDs = transcript.requests.filter { $0.eventIDs.contains(transcript.events[index].id) }.map(\.id)

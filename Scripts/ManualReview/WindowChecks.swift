@@ -85,7 +85,7 @@ import SwiftUI
             try ReviewCheck.require(review.dashboard === window, "Checks replaced the production window")
             print("PASS Production viewport/search/inspector geometry in \(language.rawValue)")
 
-            for scenario in ["chat-normal", "chat-expensive", "chat-analytics", "chat-tools", "chat-errors"] {
+            for scenario in ["chat-normal", "chat-thinking", "chat-expensive", "chat-analytics", "chat-tools", "chat-errors"] {
                 try await ReviewCheck.select(scenario, in: review)
                 guard let sheet = window.attachedSheet else { try ReviewCheck.require(false, "Chat bypassed production sheet"); return }
                 for width: CGFloat in [680, 900, 680] {
@@ -113,6 +113,57 @@ import SwiftUI
                                 )
                             }
                         }
+                        if scenario == "chat-normal" || scenario == "chat-thinking" {
+                            let expectedMin = scenario == "chat-thinking" ? 2 : 1
+                            try await ReviewCheck.wait("Missing thinking cards in \(scenario)") {
+                                let toggles = ReviewCheck.views(TelemetryReviewProbe.Probe.self, in: sheetHost)
+                                    .filter { $0.kind == "thinking-card-toggle" && !$0.isHiddenOrHasHiddenAncestor }
+                                let efforts = ReviewCheck.views(TelemetryReviewProbe.Probe.self, in: sheetHost)
+                                    .filter { $0.kind == "thinking-effort-badge" && !$0.isHiddenOrHasHiddenAncestor }
+                                return toggles.count >= expectedMin && !efforts.isEmpty
+                            }
+                            let toggles = ReviewCheck.views(TelemetryReviewProbe.Probe.self, in: sheetHost)
+                                .filter { $0.kind == "thinking-card-toggle" && !$0.isHiddenOrHasHiddenAncestor }
+                            let efforts = ReviewCheck.views(TelemetryReviewProbe.Probe.self, in: sheetHost)
+                                .filter { $0.kind == "thinking-effort-badge" && !$0.isHiddenOrHasHiddenAncestor }
+                            for probe in toggles + efforts {
+                                let rect = probe.convert(probe.bounds, to: sheetHost)
+                                try ReviewCheck.require(
+                                    rect.minX >= 0 && rect.maxX <= sheetHost.bounds.width + 1,
+                                    "Thinking/effort view escaped \(Int(width))px sheet in \(scenario): \(rect) in \(sheetHost.bounds.width)"
+                                )
+                            }
+                        }
+                    }
+                }
+                if scenario == "chat-normal", let sheetHost = sheet.contentView {
+                    let toggles = ReviewCheck.views(TelemetryReviewProbe.Probe.self, in: sheetHost)
+                        .filter { $0.kind == "thinking-card-toggle" && !$0.isHiddenOrHasHiddenAncestor }
+                    try ReviewCheck.require(toggles.allSatisfy { $0.value == 0 }, "Thinking cards did not start collapsed in chat-normal")
+                    let targetToggle = toggles.first(where: { $0.text == "2" }) ?? toggles[0]
+                    let targetID = targetToggle.text
+                    targetToggle.action?()
+                    try await ReviewCheck.wait("Thinking card did not expand on click") {
+                        ReviewCheck.views(TelemetryReviewProbe.Probe.self, in: sheetHost)
+                            .contains { $0.kind == "thinking-card-toggle" && $0.text == targetID && $0.value == 1 }
+                            && ReviewCheck.views(TelemetryReviewProbe.Probe.self, in: sheetHost)
+                                .contains { $0.kind == "thinking-card-full" && $0.text == targetID && !$0.isHiddenOrHasHiddenAncestor }
+                    }
+                    let fullProbe = ReviewCheck.views(TelemetryReviewProbe.Probe.self, in: sheetHost)
+                        .first { $0.kind == "thinking-card-full" && $0.text == targetID && !$0.isHiddenOrHasHiddenAncestor }
+                    fullProbe?.action?()
+                    try await ReviewCheck.wait("Thinking full reader sheet did not open") {
+                        guard let readerHost = sheet.attachedSheet?.contentView,
+                              let textView = ReviewCheck.views(NSTextView.self, in: readerHost).first else { return false }
+                        return textView.string.contains("SessionsView") && (targetID != "2" || textView.string.contains("380"))
+                    }
+                    if let readerSheet = sheet.attachedSheet,
+                       let esc = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                                  windowNumber: readerSheet.windowNumber, context: nil, characters: "\u{1b}",
+                                                  charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53) {
+                        readerSheet.makeKeyAndOrderFront(nil)
+                        _ = readerSheet.performKeyEquivalent(with: esc)
+                        try await ReviewCheck.wait("Thinking full reader sheet did not close") { sheet.attachedSheet == nil }
                     }
                 }
             }

@@ -99,6 +99,14 @@ struct TranscriptUserUsageDetails: View {
             VStack(alignment: .leading, spacing: 14) {
                 Text(title).font(.system(size: 12, weight: .semibold))
                 TokenUsageDetails(usage: requests.reduce(.zero) { $0 + $1.usage })
+                let totalReasoning = requests.reduce(Int64(0)) { $0 + $1.reasoning }
+                if totalReasoning > 0 {
+                    HStack {
+                        Label(L10n.text("Размышления (thinking)"), systemImage: "brain")
+                        Spacer()
+                        Text(UsageFormat.exact(totalReasoning)).monospacedDigit()
+                    }.font(.system(size: 10)).foregroundStyle(.secondary)
+                }
                 HStack {
                     Text(L10n.text("Обращений: \(requests.count)")).foregroundStyle(.secondary)
                     Spacer()
@@ -115,6 +123,15 @@ struct TranscriptUserUsageDetails: View {
                                     .font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
                                 Text(request.model.isEmpty ? L10n.text("Модель неизвестна") : request.model)
                                     .font(.system(size: 11)).lineLimit(1).truncationMode(.middle).help(request.model)
+                                if let effort = request.effort ?? TranscriptEffort.fromModel(request.model) {
+                                    TranscriptEffortBadge(effort: effort)
+                                }
+                                if request.reasoning > 0 {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "brain").font(.system(size: 8.5))
+                                        Text(UsageFormat.tokens(request.reasoning))
+                                    }.font(.system(size: 10)).monospacedDigit().foregroundStyle(.secondary)
+                                }
                                 Spacer(minLength: 0)
                                 if !policy.includes(request.modelForAccounting) {
                                     Image(systemName: "minus.circle").foregroundStyle(.secondary).help(L10n.text("Не учитывается в итогах"))
@@ -183,7 +200,14 @@ struct TranscriptRequestDetails: View {
     var policy: ModelExclusionPolicy
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(request.model.isEmpty ? L10n.text("Модель неизвестна") : request.model).font(.system(size: 12, weight: .semibold)).textSelection(.enabled)
+            HStack(spacing: 8) {
+                Text(request.model.isEmpty ? L10n.text("Модель неизвестна") : request.model)
+                    .font(.system(size: 12, weight: .semibold))
+                    .textSelection(.enabled)
+                if let effort = request.effort ?? TranscriptEffort.fromModel(request.model) {
+                    TranscriptEffortBadge(effort: effort)
+                }
+            }
             TokenUsageDetails(usage: request.usage)
             if request.reasoning > 0 {
                 HStack {
@@ -226,7 +250,17 @@ struct TranscriptMetricsView: View {
                     }.buttonStyle(.plain).accessibilityLabel(L10n.text("Состав токенов"))
                         .help(L10n.text("Состав токенов"))
                         .popover(isPresented: $tokenDetails) {
-                            TokenUsageDetails(usage: summary.reported).padding(18).frame(width: 300)
+                            VStack(alignment: .leading, spacing: 10) {
+                                TokenUsageDetails(usage: summary.reported)
+                                if summary.totalReasoningTokens > 0 {
+                                    Divider()
+                                    HStack {
+                                        Label(L10n.text("Размышления (thinking)"), systemImage: "brain")
+                                        Spacer()
+                                        Text(UsageFormat.exact(summary.totalReasoningTokens)).monospacedDigit()
+                                    }.font(.system(size: 11)).foregroundStyle(.secondary)
+                                }
+                            }.padding(18).frame(width: 300)
                         }
                     TranscriptTokenLegend(usage: summary.reported)
                 }
@@ -247,6 +281,10 @@ struct TranscriptMetricsView: View {
             Text(L10n.text("\(UsageFormat.tokens(summary.reported.total)) токенов"))
             Text("·")
             Text(L10n.text("Обращений: \(summary.requests.filter { !$0.isSupplemental }.count)"))
+            if summary.totalReasoningTokens > 0 {
+                Text("·")
+                Text(L10n.text("Размышления: \(UsageFormat.tokens(summary.totalReasoningTokens))"))
+            }
             if summary.requests.contains(where: \.isSupplemental) { Text(L10n.text("+ служебные расходы")) }
             }
         }.foregroundStyle(.secondary)
@@ -299,6 +337,7 @@ struct TranscriptAnalysisView: View {
                     let lookup = events
                     let requests = summary.expensiveRequests.filter { request in
                         query.isEmpty || request.model.localizedCaseInsensitiveContains(query)
+                            || (request.effort?.localizedCaseInsensitiveContains(query) == true)
                             || request.eventIDs.contains { lookup[$0]?.matches(query) == true }
                     }
                     if requests.isEmpty { empty }
@@ -306,7 +345,18 @@ struct TranscriptAnalysisView: View {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(alignment: .top, spacing: 12) {
                                 VStack(alignment: .leading, spacing: 5) {
-                                    Text(request.model.isEmpty ? L10n.text("Модель неизвестна") : request.model).fontWeight(.medium)
+                                    HStack(spacing: 8) {
+                                        Text(request.model.isEmpty ? L10n.text("Модель неизвестна") : request.model).fontWeight(.medium)
+                                        if let effort = request.effort ?? TranscriptEffort.fromModel(request.model) {
+                                            TranscriptEffortBadge(effort: effort)
+                                        }
+                                        if request.reasoning > 0 {
+                                            HStack(spacing: 4) {
+                                                Image(systemName: "brain").font(.system(size: 10))
+                                                Text(L10n.text("\(UsageFormat.tokens(request.reasoning)) ток."))
+                                            }.font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+                                        }
+                                    }
                                     if request.isSupplemental { Text(L10n.text("Служебные расходы сессии")).foregroundStyle(.secondary) }
                                     if let event = request.eventIDs.compactMap({ lookup[$0] }).first {
                                         Text(event.text.isEmpty ? event.title : event.text).lineLimit(2).foregroundStyle(.secondary)

@@ -241,6 +241,50 @@ private struct TranscriptUsageFailure: Error, CustomStringConvertible { var desc
             let search = try TranscriptSearchResult.evaluate(.init(transcript: value))
             try require(search.rows.count == 1, "Usage-only request hidden with system events")
         }
+        await check("Chat usage: thinking tokens, output shares and effort reconcile across Claude, Codex and Gemini") {
+            let claudeThinking = try decode("claude", #"""
+            {"type":"assistant","uuid":"c1","parentUuid":"u1","timestamp":"2026-10-01T12:00:00Z","requestId":"r1","message":{"id":"m1","role":"assistant","model":"claude-opus-5-5","output_config":{"effort":"max"},"content":[{"type":"thinking","thinking":"Checking invariants before calling Read."}],"usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}
+            {"type":"assistant","uuid":"c2","parentUuid":"c1","timestamp":"2026-10-01T12:00:01Z","requestId":"r1","message":{"id":"m1","role":"assistant","model":"claude-opus-5-5","output_config":{"effort":"max"},"content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"A.swift"}}],"usage":{"input_tokens":400,"output_tokens":500,"output_tokens_details":{"thinking_tokens":350},"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}
+            """#)
+            try require(claudeThinking.requests.count == 1
+                && claudeThinking.requests[0].reasoning == 350
+                && claudeThinking.requests[0].effort == "max",
+                "Claude final thinking_tokens or effort not recorded on request")
+            let claudeSummary = TranscriptUsageSummary(transcript: claudeThinking, day: nil, policy: .init())
+            try require(claudeSummary.totalReasoningTokens == 350, "Summary lost total reasoning tokens")
+            let thinkingEvent = claudeThinking.events.first { $0.kind == .thinking }
+            try require(thinkingEvent?.thinking?.tokens == 350
+                && thinkingEvent?.thinking?.tokenSource == .recorded
+                && thinkingEvent?.thinking?.outputTokens == 500
+                && abs((thinkingEvent?.thinking?.shareOfOutput ?? 0) - 0.7) < 1e-9,
+                "Claude thinking event was not upgraded from estimated to recorded tokens")
+
+            let codexEncrypted = try decode("codex", #"""
+            {"type":"turn_context","payload":{"model":"gpt-5.4","effort":"high"}}
+            {"type":"response_item","timestamp":"2026-10-01T12:00:00Z","payload":{"type":"reasoning","encrypted_content":"opaque"}}
+            {"type":"response_item","timestamp":"2026-10-01T12:00:01Z","payload":{"type":"function_call","name":"exec","call_id":"c1","arguments":"ls"}}
+            {"type":"event_msg","timestamp":"2026-10-01T12:00:02Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":800,"cached_input_tokens":0,"output_tokens":200,"reasoning_output_tokens":150,"total_tokens":1000}}}}
+            """#)
+            let codexTool = codexEncrypted.events.first { $0.kind == .tool }
+            try require(codexEncrypted.requests.first?.effort == "high"
+                && codexEncrypted.requests.first?.reasoning == 150
+                && codexTool?.effort == "high"
+                && codexTool?.thinking?.isEncrypted == true
+                && codexTool?.thinking?.tokens == 150
+                && codexTool?.thinking?.outputTokens == 200,
+                "Codex encrypted reasoning tokens or effort not linked to step")
+
+            let geminiThoughts = try decode("gemini", #"""
+            {"type":"gemini","id":"g1","timestamp":"2026-10-01T12:00:00Z","model":"gemini-2.5-pro-high","thoughts":"Evaluating edge cases","content":"Done","tokens":{"input":100,"cached":0,"output":80,"thoughts":120,"total":300}}
+            """#)
+            let geminiReply = geminiThoughts.events.first { $0.kind == .assistant }
+            try require(geminiThoughts.requests.first?.reasoning == 120
+                && geminiThoughts.requests.first?.effort == "high"
+                && geminiReply?.thinking?.tokens == 120
+                && geminiReply?.thinking?.outputTokens == 200
+                && abs((geminiReply?.thinking?.shareOfOutput ?? 0) - 0.6) < 1e-9,
+                "Gemini separate thoughts tokens produced wrong output share")
+        }
         await check("Chat usage: replayed Codex prefix excluded and missing parent is explicit") {
             let parent = try decode("codex", codex)
             let fork = #"{"type":"session_meta","timestamp":"2026-10-01T13:00:00Z","payload":{"forked_from_id":"parent"}}"# + "\n" + codex

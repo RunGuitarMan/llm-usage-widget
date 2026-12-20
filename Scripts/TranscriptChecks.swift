@@ -185,22 +185,124 @@ private struct TranscriptCheckFailure: Error, CustomStringConvertible { var desc
             defer { try? FileManager.default.removeItem(at: root) }
             let id = "c8403261-721c-4da9-baef-3133a7f0be62"
             let logs = root.appendingPathComponent(".gemini/antigravity/brain/\(id)/.system_generated/logs")
+            let conversations = root.appendingPathComponent(".gemini/antigravity/conversations")
             try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: conversations, withIntermediateDirectories: true)
             let compact = #"{"type":"USER_INPUT","created_at":"2026-12-19T20:00:00Z","content":"short"}"# + "\n"
             let full = [
                 #"{"type":"USER_INPUT","created_at":"2026-12-19T20:00:00Z","content":"Check Antigravity"}"#,
-                #"{"type":"PLANNER_RESPONSE","created_at":"2026-12-19T20:00:02Z","model":"gemini-4-carbon-high","thinking":"Inspecting","content":"Found it","tool_calls":[{"name":"run_command","args":{"CommandLine":"ls"}}]}"#,
-                #"{"type":"GENERIC","created_at":"2026-12-19T20:00:03Z","status":"DONE","exit_code":0,"content":"file.txt"}"#
+                #"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-19T20:00:02Z","model":"gemini-4-carbon-high","thinking":"Inspecting","content":"Found it","tool_calls":[{"name":"run_command","args":{"CommandLine":"ls"}}]}"#,
+                #"{"type":"GENERIC","created_at":"2026-12-19T20:00:03Z","status":"DONE","exit_code":0,"content":"file.txt"}"#,
+                #"{"type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-12-19T20:00:04Z","model":"gemini-4-neon-low","thinking":"Checking status","tool_calls":[{"name":"run_command","args":{"CommandLine":"pwd"}}]}"#,
+                #"{"type":"GENERIC","created_at":"2026-12-19T20:00:05Z","status":"DONE","exit_code":0,"content":"/workspace"}"#
             ].joined(separator: "\n") + "\n"
             try compact.write(to: logs.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
             try full.write(to: logs.appendingPathComponent("transcript_full.jsonl"), atomically: true, encoding: .utf8)
+
+            // Build a read-only steps table with protobuf ModelUsage (top field 9 -> field 3=439, field 9=395).
+            let dbURL = conversations.appendingPathComponent("\(id).db")
+            var db: OpaquePointer?
+            try require(sqlite3_open(dbURL.path, &db) == SQLITE_OK, "Antigravity fixture DB open failed")
+            try require(sqlite3_exec(db, "CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);", nil, nil, nil) == SQLITE_OK, "Antigravity steps table failed")
+            // ModelUsage: field 3 (tag 0x18) = 439 (0xB7, 0x03), field 9 (tag 0x48) = 395 (0x8B, 0x03) -> 6 bytes
+            // Outer: field 9 length-delimited (tag 0x4A, len 0x06) + ModelUsage bytes
+            let protoBytes: [UInt8] = [0x4A, 0x06, 0x18, 0xB7, 0x03, 0x48, 0x8B, 0x03]
+            var stmt: OpaquePointer?
+            try require(sqlite3_prepare_v2(db, "INSERT INTO steps (idx, metadata) VALUES (1, ?);", -1, &stmt, nil) == SQLITE_OK, "Prepare step insert failed")
+            _ = protoBytes.withUnsafeBytes { raw in
+                sqlite3_bind_blob(stmt, 1, raw.baseAddress, Int32(protoBytes.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            }
+            try require(sqlite3_step(stmt) == SQLITE_DONE, "Step insert failed")
+            sqlite3_finalize(stmt)
+            sqlite3_close(db)
+            let dbBefore = try Data(contentsOf: dbURL)
+
             let target = UsageSession(id: "antigravity:" + id, models: ["gemini-4-carbon"], usage: .zero, agent: "antigravity", originalID: id)
             let result = try await TranscriptService(home: root, environment: [:]).load(session: target)
+            let dbAfter = try Data(contentsOf: dbURL)
+            try require(dbBefore == dbAfter, "Antigravity conversation DB was mutated")
             try require(result.files.first?.lastPathComponent == "transcript_full.jsonl", "Compact transcript selected over full")
-            try require(result.events.map(\.kind) == [.user, .context, .assistant, .tool], "Unexpected Antigravity event kinds")
-            try require(result.events[0].text == "Check Antigravity" && result.events[2].text == "Found it"
-                && result.events[2].model == "gemini-4-carbon-high" && result.events[3].output == "file.txt",
-                "Antigravity message or tool output lost")
+            try require(result.events.map(\.kind) == [.user, .assistant, .tool, .thinking, .tool], "Unexpected Antigravity event kinds: \(result.events.map(\.kind))")
+            try require(result.events[0].text == "Check Antigravity" && result.events[1].text == "Found it"
+                && result.events[1].model == "gemini-4-carbon-high" && result.events[1].effort == "high"
+                && result.events[1].thinking?.text == "Inspecting"
+                && result.events[1].thinking?.tokens == 395 && result.events[1].thinking?.tokenSource == .recorded
+                && result.events[1].thinking?.outputTokens == 439
+                && result.events[2].output == "file.txt" && result.events[2].effort == "high",
+                "Antigravity step 1 thinking, effort or SQLite token metrics lost")
+            try require(result.events[3].kind == .thinking && result.events[3].thinking?.text == "Checking status"
+                && result.events[3].effort == "low" && result.events[3].thinking?.tokenSource == .estimated
+                && result.events[4].effort == "low" && result.events[4].output == "/workspace",
+                "Antigravity tool-only step 2 thinking or effort lost")
+        }
+        await check("Chat: Claude streaming thinking, tool-only turns, encrypted metrics, effort and subagents") {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let sessionID = "22222222-2222-4222-8222-222222222222"
+            let project = root.appendingPathComponent("projects/demo")
+            let subagents = project.appendingPathComponent("\(sessionID)/subagents")
+            try FileManager.default.createDirectory(at: subagents, withIntermediateDirectories: true)
+            let mainLog = [
+                #"{"type":"user","timestamp":"2026-12-19T10:00:00Z","message":{"role":"user","content":"Analyze performance"}}"#,
+                // Streaming thinking + text response sharing requestId & message.id -> merges into 1 .assistant event
+                #"{"type":"assistant","timestamp":"2026-12-19T10:00:02Z","requestId":"req_1","perTurnEffort":"high","thinkingDurationMs":4500,"message":{"id":"msg_1","role":"assistant","model":"claude-opus-5-5","content":[{"type":"thinking","thinking":"Inspecting flamegraph first."}],"usage":{"input_tokens":500,"output_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+                #"{"type":"assistant","timestamp":"2026-12-19T10:00:04Z","requestId":"req_1","perTurnEffort":"high","message":{"id":"msg_1","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"Starting profile review."}],"usage":{"input_tokens":500,"output_tokens":200,"output_tokens_details":{"thinking_tokens":140},"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+                // Encrypted empty-text thinking with recorded metrics + tool_use -> standalone .thinking before .tool
+                #"{"type":"assistant","timestamp":"2026-12-19T10:00:06Z","requestId":"req_2","thinkingDurationMs":3200,"message":{"id":"msg_2","role":"assistant","model":"claude-opus-5-5","output_config":{"effort":"max"},"content":[{"type":"thinking","thinking":"","signature":"enc_sig"}],"usage":{"input_tokens":600,"output_tokens":320,"output_tokens_details":{"thinking_tokens":260},"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+                #"{"type":"assistant","timestamp":"2026-12-19T10:00:07Z","requestId":"req_2","message":{"id":"msg_2","role":"assistant","model":"claude-opus-5-5","output_config":{"effort":"max"},"content":[{"type":"tool_use","id":"toolu_main","name":"Read","input":{"file_path":"App.swift"}}],"usage":{"input_tokens":600,"output_tokens":320,"output_tokens_details":{"thinking_tokens":260},"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+                // Zero-token empty thinking -> folded as hidden context, not timeline noise
+                #"{"type":"assistant","timestamp":"2026-12-19T10:00:08Z","requestId":"req_3","message":{"id":"msg_3","role":"assistant","model":"claude-opus-5-5","content":[{"type":"thinking","thinking":""}]}}"#
+            ].joined(separator: "\n") + "\n"
+            let subLog = [
+                #"{"type":"assistant","timestamp":"2026-12-19T10:00:09Z","requestId":"req_sub","perTurnEffort":"medium","thinkingDurationMs":1100,"message":{"id":"msg_sub","role":"assistant","model":"claude-haiku-5-5","content":[{"type":"thinking","thinking":"Subagent checking helpers."},{"type":"tool_use","id":"toolu_sub","name":"Grep","input":{"pattern":"Store"}}],"usage":{"input_tokens":300,"output_tokens":100,"output_tokens_details":{"thinking_tokens":65},"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#
+            ].joined(separator: "\n") + "\n"
+            try mainLog.write(to: project.appendingPathComponent("\(sessionID).jsonl"), atomically: true, encoding: .utf8)
+            try subLog.write(to: subagents.appendingPathComponent("agent-helper.jsonl"), atomically: true, encoding: .utf8)
+
+            let service = TranscriptService(home: root, environment: ["CLAUDE_CONFIG_DIR": root.path])
+            let loaded = try await service.load(session: session("claude", sessionID))
+            let visible = try TranscriptSearchResult.evaluate(.init(transcript: loaded))
+            let visibleEvents = visible.rows.filter { !$0.isContext }.flatMap(\.events)
+            try require(visibleEvents.map(\.kind) == [.user, .assistant, .thinking, .tool, .thinking, .tool],
+                        "Unexpected visible Claude events: \(visibleEvents.map(\.kind))")
+            try require(visibleEvents[1].thinking?.text == "Inspecting flamegraph first."
+                && visibleEvents[1].thinking?.tokens == 140 && visibleEvents[1].thinking?.tokenSource == .recorded
+                && visibleEvents[1].thinking?.outputTokens == 200 && visibleEvents[1].thinking?.durationSeconds == 4.5
+                && visibleEvents[1].effort == "high" && visibleEvents[1].model == "claude-opus-5-5",
+                "Merged Claude assistant thinking/effort metrics mismatch")
+            try require(visibleEvents[2].thinking?.isEncrypted == true && visibleEvents[2].thinking?.tokens == 260
+                && visibleEvents[2].effort == "max" && visibleEvents[3].effort == "max",
+                "Encrypted Claude thinking or output_config effort lost")
+            try require(visibleEvents[4].origin == "agent-helper.jsonl" && visibleEvents[4].model == "claude-haiku-5-5"
+                && visibleEvents[4].effort == "medium" && visibleEvents[4].thinking?.tokens == 65
+                && visibleEvents[5].model == "claude-haiku-5-5" && visibleEvents[5].effort == "medium",
+                "Subagent distinct model/effort/thinking lost")
+        }
+        await check("Chat: Codex reasoning summaries, dual-stream deduplication, turn effort and thinking filter") {
+            let lines = #"""
+            {"type":"turn_context","payload":{"turn_id":"t1","model":"gpt-5.4","effort":"xhigh"}}
+            {"type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"Checking call graph"}],"encrypted_content":"enc"}}
+            {"type":"event_msg","payload":{"type":"agent_reasoning","text":"Checking call graph"}}
+            {"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"c1","input":"ls"}}
+            {"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1","output":"ok"}}
+            {"type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"Synthesizing final answer"}]}}
+            {"type":"event_msg","payload":{"type":"agent_reasoning","text":"Synthesizing final answer"}}
+            {"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"All clear"}]}}
+            {"type":"event_msg","payload":{"type":"agent_message","message":"All clear"}}
+            """#
+            let events = try decode("codex", lines)
+            let transcript = SessionTranscript(events: events)
+            let visible = events.filter { !$0.isHiddenContext }
+            try require(visible.map(\.kind) == [.thinking, .tool, .assistant], "Codex dual reasoning streams duplicated or misordered: \(visible.map(\.kind))")
+            try require(visible[0].thinking?.text == "Checking call graph" && visible[0].effort == "xhigh" && visible[0].model == "gpt-5.4"
+                && visible[1].effort == "xhigh" && visible[2].thinking?.text == "Synthesizing final answer" && visible[2].effort == "xhigh",
+                "Codex turn effort, model or merged assistant thinking lost")
+            let onlyThinking = try TranscriptSearchResult.evaluate(.init(transcript: transcript, filter: .thinking))
+            try require(onlyThinking.eventCount == 2, "Thinking filter missed standalone or embedded thinking events")
+            let byThought = try TranscriptSearchResult.evaluate(.init(transcript: transcript, query: "call graph"))
+            try require(byThought.eventCount == 1 && byThought.rows.first?.events.first?.kind == .thinking, "Search did not index thinking text")
+            let byEffort = try TranscriptSearchResult.evaluate(.init(transcript: transcript, query: "xhigh"))
+            try require(byEffort.eventCount >= 3, "Search did not index effort level")
         }
     }
 }

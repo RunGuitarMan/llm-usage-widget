@@ -11,6 +11,7 @@ struct TranscriptRequest: Identifiable, Sendable {
     var billing: TranscriptBilling
     var usage: TokenUsage
     var reasoning: Int64 = 0
+    var effort: String? = nil
     var isReplay = false
     var isSidechain = false
     var priced = false
@@ -66,6 +67,8 @@ struct TranscriptUsageSummary: Sendable {
     var expensiveRequests: [TranscriptRequest] = []
     var reported = TokenUsage.zero
     var included = TokenUsage.zero
+    var totalReasoningTokens: Int64 = 0
+    var includedReasoningTokens: Int64 = 0
     var tools: [TranscriptToolSummary] = []
     var unknownDates = 0
     var selectedDay: UsageDay?
@@ -85,7 +88,11 @@ struct TranscriptUsageSummary: Sendable {
         }
         for request in requests {
             reported = reported + request.usage
-            if policy.includes(request.modelForAccounting) { included = included + request.usage }
+            totalReasoningTokens += request.reasoning
+            if policy.includes(request.modelForAccounting) {
+                included = included + request.usage
+                includedReasoningTokens += request.reasoning
+            }
         }
         expensiveRequests = requests.sorted {
             if ($0.usage.costIsIncomplete == true) != ($1.usage.costIsIncomplete == true) { return $0.usage.costIsIncomplete != true }
@@ -168,7 +175,7 @@ struct TranscriptUserAttribution {
         } else if type == "turn_context"
                     || (eventType == "token_count" && (turnID == nil || turnID.flatMap { turnUsers[$0] } == currentUser))
                     || payload["role"] as? String == "assistant"
-                    || ["function_call", "custom_tool_call"].contains(payload["type"] as? String ?? "") {
+                    || ["function_call", "custom_tool_call", "reasoning"].contains(payload["type"] as? String ?? "") {
             if let turn, let currentUser, turnID == nil || type == "turn_context" { turnUsers[turn] = currentUser }
             awaitingTurn = false
         }
@@ -190,6 +197,7 @@ enum TranscriptUsageParser {
     private struct CodexTurn {
         var model = ""
         var speed: String?
+        var effort: String?
         var pending: [String] = []
     }
 
@@ -218,7 +226,7 @@ enum TranscriptUsageParser {
         transcript.events.removeAll(where: \.isUsageOnly)
         for index in transcript.events.indices { transcript.events[index].requestIDs = [] }
         var references: [UUID: [String]] = [:]
-        for event in transcript.events where event.kind == .assistant || (event.kind == .tool && !event.isToolResultOnly) {
+        for event in transcript.events where event.kind == .assistant || event.kind == .thinking || (event.kind == .tool && !event.isToolResultOnly) {
             for record in event.records where (event.kind != .tool && source != "codex") || event.records.first?.id == record.id {
                 references[record.id, default: []].append(event.id)
             }
@@ -230,6 +238,7 @@ enum TranscriptUsageParser {
         let sourceRecords = records(original)
         var model = ""
         var speed: String?
+        var activeEffort: String?
         var currentTurn: String?
         var turns: [String: CodexTurn] = [:]
         var legacyTurn = CodexTurn()
@@ -240,7 +249,7 @@ enum TranscriptUsageParser {
         var serial = 0
         var sequence = 0
         func append(model: String, date: Date?, events: [String], billing: TranscriptBilling,
-                    usage: TokenUsage, reasoning: Int64 = 0, key: String?, sidechain: Bool = false, replayKey: String? = nil, preferLatest: Bool = false, telemetryIdentity: TranscriptTelemetryIdentity? = nil, unknown: Bool = false) {
+                    usage: TokenUsage, reasoning: Int64 = 0, effort: String? = nil, key: String?, sidechain: Bool = false, replayKey: String? = nil, preferLatest: Bool = false, telemetryIdentity: TranscriptTelemetryIdentity? = nil, unknown: Bool = false) {
             var seen = Set<String>()
             let ids = events.filter { seen.insert($0).inserted }
             let replayIndex = replayKey.flatMap { sidechainIndexes[$0] }.flatMap { index in
@@ -250,6 +259,8 @@ enum TranscriptUsageParser {
                 let old = transcript.requests[index]
                 var seen = Set<String>()
                 let allIDs = (old.eventIDs + ids).filter { seen.insert($0).inserted }
+                let mergedReasoning = max(old.reasoning, reasoning)
+                let mergedEffort = effort ?? old.effort
                 // A placeholder never replaces known counters; known counters,
                 // including a real zero, always replace a placeholder.
                 let replaces: Bool
@@ -260,9 +271,13 @@ enum TranscriptUsageParser {
                 }
                 if replaces {
                     transcript.requests[index] = .init(id: old.id, model: model, timestamp: date, eventIDs: allIDs,
-                        billing: billing, usage: usage, reasoning: reasoning, isSidechain: sidechain, sequence: old.sequence, telemetryIdentity: telemetryIdentity,
+                        billing: billing, usage: usage, reasoning: mergedReasoning, effort: mergedEffort, isSidechain: sidechain, sequence: old.sequence, telemetryIdentity: telemetryIdentity,
                         countersUnknown: unknown)
-                } else { transcript.requests[index].eventIDs = allIDs }
+                } else {
+                    transcript.requests[index].eventIDs = allIDs
+                    transcript.requests[index].reasoning = mergedReasoning
+                    if transcript.requests[index].effort == nil { transcript.requests[index].effort = mergedEffort }
+                }
                 if let key { indexes[key] = index }
                 return
             }
@@ -270,7 +285,7 @@ enum TranscriptUsageParser {
             if let key { indexes[key] = transcript.requests.count }
             if let replayKey { sidechainIndexes[replayKey] = transcript.requests.count }
             transcript.requests.append(.init(id: "request-\(serial)", model: model, timestamp: date,
-                eventIDs: ids, billing: billing, usage: usage, reasoning: reasoning, isSidechain: sidechain, sequence: sequence, telemetryIdentity: telemetryIdentity,
+                eventIDs: ids, billing: billing, usage: usage, reasoning: reasoning, effort: effort, isSidechain: sidechain, sequence: sequence, telemetryIdentity: telemetryIdentity,
                 countersUnknown: unknown))
         }
         for record in sourceRecords {
@@ -301,11 +316,15 @@ enum TranscriptUsageParser {
                 if split > 0 { tokens["cache_creation_input_tokens"] = split }
                 let usage = TokenUsage(input: tokens["input_tokens", default: 0], output: tokens["output_tokens", default: 0],
                     cacheCreate: tokens["cache_creation_input_tokens", default: 0], cacheRead: tokens["cache_read_input_tokens", default: 0], costIsIncomplete: true)
+                let details = TranscriptJSON.object(raw["output_tokens_details"])
+                let thinkingTokens = (details["thinking_tokens"] ?? raw["thinking_tokens"]).flatMap(number) ?? 0
+                let effort = TranscriptEffort.extract(from: message, outer: root, model: model)
                 let messageID = message["id"] as? String
                 let requestID = root["requestId"] as? String
                 let key = claudeKey
                 append(model: model, date: date, events: events,
                        billing: .init(tokens: tokens, speed: raw["speed"] as? String, cacheCreation: cache), usage: usage,
+                       reasoning: thinkingTokens, effort: effort,
                        key: key, sidechain: root["isSidechain"] as? Bool == true,
                        replayKey: messageID.map { $0 + "|" + (requestID == nil ? "requestless" : String(describing: root["timestamp"] ?? "")) },
                        preferLatest: requestID == nil, telemetryIdentity: .init(sessionID: ClaudeTelemetrySanitizer.session(root["sessionId"]), requestID: ClaudeTelemetrySanitizer.identifier(requestID), clientRequestID: ClaudeTelemetrySanitizer.identifier(root["clientRequestId"] ?? root["client_request_id"])),
@@ -326,7 +345,7 @@ enum TranscriptUsageParser {
                 let eventType = type == "event_msg" ? payload["type"] as? String : nil
                 let explicitTurn = payload["turn_id"] as? String
                 if let explicitTurn, type == "turn_context" || eventType == "task_started" {
-                    if turns[explicitTurn] == nil { turns[explicitTurn] = .init(model: model, speed: speed) }
+                    if turns[explicitTurn] == nil { turns[explicitTurn] = .init(model: model, speed: speed, effort: activeEffort) }
                     currentTurn = explicitTurn
                 }
                 let turnID = explicitTurn ?? currentTurn
@@ -343,7 +362,13 @@ enum TranscriptUsageParser {
                     let settings = TranscriptJSON.object(payload["thread_settings"])
                     if let value = (settings["model"] ?? payload["model"]) as? String { turn.model = value }
                     if let value = (settings["service_tier"] ?? payload["service_tier"]) as? String { turn.speed = value }
-                    if turnID == currentTurn { model = turn.model; speed = turn.speed }
+                    let rawEffort = (settings["effort"] ?? settings["reasoning_effort"]
+                        ?? payload["effort"] ?? payload["reasoning_effort"]
+                        ?? TranscriptJSON.object(payload["reasoning"])["effort"]) as? String
+                    if let normalized = TranscriptEffort.normalize(rawEffort) ?? TranscriptEffort.fromModel(turn.model) {
+                        turn.effort = normalized
+                    }
+                    if turnID == currentTurn { model = turn.model; speed = turn.speed; activeEffort = turn.effort }
                 }
                 if turnID == nil, payload["type"] as? String == "user_message" || payload["role"] as? String == "user" {
                     turn.pending.removeAll()
@@ -377,8 +402,11 @@ enum TranscriptUsageParser {
                 // the previous turn's pending reply until its own counter arrives.
                 let owner = userAttribution.owners[record.id]
                 let pending = turn.pending.filter { owner == nil || eventOwners[$0] == owner }
+                let turnEffort = TranscriptEffort.normalize((payload["effort"] ?? info["effort"]) as? String)
+                    ?? turn.effort
+                    ?? TranscriptEffort.fromModel(recordedModel)
                 append(model: recordedModel, date: date, events: pending, billing: .init(tokens: tokens, speed: turn.speed),
-                       usage: usage, reasoning: tokens["reasoning_output_tokens", default: 0], key: nil)
+                       usage: usage, reasoning: tokens["reasoning_output_tokens", default: 0], effort: turnEffort, key: nil)
                 let consumed = Set(pending)
                 turn.pending.removeAll { consumed.contains($0) }
             } else {
@@ -399,10 +427,12 @@ enum TranscriptUsageParser {
                 var input = tokens["input", default: 0]
                 if cached > 0 && tokens["total"] == input + tool + output + thoughts { input -= min(input, cached) }
                 input += tool
-                append(model: root["model"] as? String ?? "", date: date, events: events, billing: .init(tokens: tokens),
+                let geminiModel = root["model"] as? String ?? ""
+                let geminiEffort = TranscriptEffort.extract(from: root, outer: root, model: geminiModel)
+                append(model: geminiModel, date: date, events: events, billing: .init(tokens: tokens),
                        usage: .init(input: input, output: output, cacheRead: cached,
                             additional: max(thoughts, tokens["total", default: input + output + cached + thoughts] - input - output - cached), costIsIncomplete: true),
-                       reasoning: thoughts, key: (root["id"] as? String).map { "gemini|" + $0 })
+                       reasoning: thoughts, effort: geminiEffort, key: (root["id"] as? String).map { "gemini|" + $0 })
             }
             guard transcript.requests.count <= maximumRequests else { throw UsageError.outputTooLarge }
         }
@@ -439,15 +469,65 @@ enum TranscriptUsageParser {
             }
             if transcript.requests[index].eventIDs.isEmpty {
                 let request = transcript.requests[index]
-                var event = TranscriptEvent(id: request.id, kind: .assistant, title: L10n.text("Обращение к модели"), timestamp: request.timestamp, model: request.model)
+                var event = TranscriptEvent(id: request.id, kind: .assistant, title: L10n.text("Обращение к модели"),
+                                            timestamp: request.timestamp, model: request.model, effort: request.effort)
                 event.isUsageOnly = true
                 if let record = recordsBySequence[request.sequence] { event.attach(record) }
                 eventIndex[event.id] = transcript.events.count
                 transcript.events.append(event)
                 transcript.requests[index].eventIDs = [event.id]
             }
-            for id in transcript.requests[index].eventIDs {
-                if let row = eventIndex[id] { transcript.events[row].requestIDs.append(transcript.requests[index].id) }
+            let request = transcript.requests[index]
+            let rows = request.eventIDs.compactMap { eventIndex[$0] }
+            for row in rows {
+                transcript.events[row].requestIDs.append(request.id)
+                if transcript.events[row].model == nil, !request.model.isEmpty {
+                    transcript.events[row].model = request.model
+                }
+                if transcript.events[row].effort == nil, let effort = request.effort {
+                    transcript.events[row].effort = effort
+                }
+            }
+            if !request.countersUnknown {
+                let separateAdditional = (request.usage.additional ?? 0) >= request.reasoning && request.reasoning > 0
+                let totalOutput = separateAdditional
+                    ? request.usage.output + request.reasoning
+                    : max(request.usage.output, request.reasoning)
+                let thinkingRows = rows.filter { transcript.events[$0].thinking != nil }
+                if thinkingRows.count == 1, let row = thinkingRows.first {
+                    transcript.events[row].thinking?.applyRecordedUsage(
+                        reasoningTokens: request.reasoning > 0 ? request.reasoning : nil,
+                        outputTokens: totalOutput > 0 ? totalOutput : nil
+                    )
+                } else if thinkingRows.count > 1, request.reasoning > 0 {
+                    let weights = thinkingRows.map { max(1, transcript.events[$0].thinking?.text.utf8.count ?? 0) }
+                    let totalWeight = max(1, weights.reduce(0, +))
+                    var remaining = request.reasoning
+                    for (offset, row) in thinkingRows.enumerated() {
+                        let portion: Int64
+                        if offset == thinkingRows.count - 1 {
+                            portion = max(0, remaining)
+                        } else {
+                            portion = max(0, Int64((Double(request.reasoning) * Double(weights[offset]) / Double(totalWeight)).rounded()))
+                            remaining -= portion
+                        }
+                        transcript.events[row].thinking?.applyRecordedUsage(
+                            reasoningTokens: portion > 0 ? portion : nil,
+                            outputTokens: totalOutput > 0 ? totalOutput : nil
+                        )
+                    }
+                } else if thinkingRows.isEmpty, request.reasoning > 0 {
+                    if let targetRow = rows.first(where: { transcript.events[$0].kind == .thinking || transcript.events[$0].kind == .assistant })
+                        ?? rows.first {
+                        transcript.events[targetRow].thinking = TranscriptThinking(
+                            text: "",
+                            isEncrypted: true,
+                            tokens: request.reasoning,
+                            tokenSource: .recorded,
+                            outputTokens: totalOutput > 0 ? totalOutput : nil
+                        )
+                    }
+                }
             }
         }
         transcript.events = transcript.events.enumerated().sorted {
