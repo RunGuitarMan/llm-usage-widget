@@ -155,16 +155,21 @@ struct TranscriptCostService: Sendable {
     var runner = ProcessRunner(timeout: 90)
     var telemetryStore: ClaudeTelemetryStore?
 
-    func price(_ original: SessionTranscript, source: String, customPath: String, pricingKey: String?) async throws -> SessionTranscript {
+    func price(_ original: SessionTranscript, source: String, customPath: String, pricingKey: String?,
+               timezone: String = "UTC", distributeMultiDayRemainders: Bool = true) async throws -> SessionTranscript {
         guard original.usageSupported, !original.requests.isEmpty || (source == "claude" && original.claudeSessionID != nil) else { return original }
         if let runtime {
             return try await runtime.withExecutable { executable in
-                try await price(original, source: source, pricingKey: pricingKey, executable: executable)
+                try await price(original, source: source, pricingKey: pricingKey, executable: executable,
+                                timezone: timezone, distributeMultiDayRemainders: distributeMultiDayRemainders)
             }
         }
-        return try await price(original, source: source, pricingKey: pricingKey, executable: try await resolver.resolve(customPath: customPath))
+        return try await price(original, source: source, pricingKey: pricingKey,
+                               executable: try await resolver.resolve(customPath: customPath),
+                               timezone: timezone, distributeMultiDayRemainders: distributeMultiDayRemainders)
     }
-    private func price(_ original: SessionTranscript, source: String, pricingKey: String?, executable: URL) async throws -> SessionTranscript {
+    private func price(_ original: SessionTranscript, source: String, pricingKey: String?, executable: URL,
+                       timezone: String, distributeMultiDayRemainders: Bool) async throws -> SessionTranscript {
         var transcript = original
         var telemetry: (sid: String, events: [ClaudeTelemetryEvent])?
         if source == "claude", !transcript.imported, let sid = transcript.claudeSessionID,
@@ -199,7 +204,11 @@ struct TranscriptCostService: Sendable {
             // Both recoveries solve cache-write TTLs from Claude's own costs at the report's tariffs.
             ClaudeSessionAccounting.resolveCacheTTL(&transcript, rates: transcript.telemetryRates)
             if let telemetry {
-                transcript = ClaudeTelemetryAccounting.recover(transcript, sessionID: telemetry.sid, events: telemetry.events, rates: transcript.telemetryRates)
+                transcript = ClaudeTelemetryAccounting.recover(transcript, sessionID: telemetry.sid, events: telemetry.events,
+                                                               rates: transcript.telemetryRates, timezone: timezone)
+            }
+            if distributeMultiDayRemainders {
+                ClaudeSessionAccounting.distributeRemainders(&transcript, timezone: timezone)
             }
         }
         guard !transcript.requests.isEmpty else { return transcript }

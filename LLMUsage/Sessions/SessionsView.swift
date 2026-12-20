@@ -355,8 +355,37 @@ struct SessionDetailView: View {
                         openChat(session)
                     }
                     if session.usage.costIsIncomplete == true {
-                        Label(L10n.text("Стоимость неполная: часть данных недоступна."), systemImage: "info.circle")
-                            .font(.caption).foregroundStyle(.secondary)
+                        let diagnostics = session.visibleCostDiagnostics
+                        if !diagnostics.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(diagnostics) { item in
+                                    Label(item.localizedSummary(), systemImage: "info.circle")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        } else {
+                            Label(L10n.text("Стоимость неполная: часть данных недоступна."), systemImage: "info.circle")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    } else if let bg = session.visibleBackgroundSummary, bg.cost >= 0.005 || bg.tokens > 0 {
+                        let directCost = max(0, session.usage.cost - bg.cost)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label(
+                                bg.isDistributedAcrossDays
+                                    ? L10n.text("Прямые запросы: \(UsageFormat.cost(directCost)) · фоновые вызовы (доля дня): \(UsageFormat.cost(bg.cost))")
+                                    : L10n.text("Прямые запросы: \(UsageFormat.cost(directCost)) · фоновые вызовы: \(UsageFormat.cost(bg.cost))"),
+                                systemImage: "sparkles"
+                            )
+                            if bg.isDistributedAcrossDays, let s = bg.spanStart, let e = bg.spanEnd {
+                                let range = "\(UsageFormat.date(s, timezone: store.timezone)) – \(UsageFormat.date(e, timezone: store.timezone))"
+                                Text(L10n.text("Фоновые SDK-вызовы Claude Code (\(UsageFormat.tokens(bg.tokens)) ток., сессия \(range)) распределены по активности дня."))
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     }
                     Divider()
                     TokenUsageDetails(usage: session.usage)

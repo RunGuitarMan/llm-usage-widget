@@ -12,7 +12,8 @@ final class TranscriptReaderModel: ObservableObject {
 
     init(transcript: SessionTranscript? = nil) { self.transcript = transcript }
 
-    func load(_ session: UsageSession, file: URL? = nil, customPath: String = "", pricingKey: String? = nil, services: TranscriptServices = .live) async {
+    func load(_ session: UsageSession, file: URL? = nil, customPath: String = "", pricingKey: String? = nil,
+              timezone: String = "UTC", services: TranscriptServices = .live) async {
         let token = UUID()
         request = token
         isLoading = true
@@ -24,7 +25,7 @@ final class TranscriptReaderModel: ObservableObject {
             guard request == token, !Task.isCancelled else { return }
             transcript = result
             do {
-                let priced = try await services.price(result, session.sourceID, customPath, pricingKey)
+                let priced = try await services.price(result, session.sourceID, customPath, pricingKey, timezone)
                 guard request == token, !Task.isCancelled else { return }
                 transcript = priced
             } catch is CancellationError { }
@@ -141,7 +142,8 @@ struct SessionChatView: View {
         }
         .task(id: reload) {
             if !isDemo && (reader.transcript == nil || reload > 0) {
-                await reader.load(session, file: selectedFile, customPath: customPath, pricingKey: pricingKey, services: transcriptServices)
+                await reader.load(session, file: selectedFile, customPath: customPath, pricingKey: pricingKey,
+                                  timezone: day?.timezone ?? timezone, services: transcriptServices)
             }
         }
         .task(id: searchRequest) {
@@ -1014,11 +1016,11 @@ enum TranscriptPreview {
 /// Inject I/O at the boundary; TranscriptReaderModel owns the same loading and error lifecycle.
 struct TranscriptServices {
     var load: @MainActor (UsageSession, URL?) async throws -> SessionTranscript
-    var price: @MainActor (SessionTranscript, String, String, String?) async throws -> SessionTranscript
+    var price: @MainActor (SessionTranscript, String, String, String?, String) async throws -> SessionTranscript
 
     static let live = Self(
         load: { try await TranscriptService().load(session: $0, file: $1) },
-        price: { try await TranscriptCostService().price($0, source: $1, customPath: $2, pricingKey: $3) })
+        price: { try await TranscriptCostService().price($0, source: $1, customPath: $2, pricingKey: $3, timezone: $4) })
 }
 
 private struct TranscriptServicesKey: EnvironmentKey {

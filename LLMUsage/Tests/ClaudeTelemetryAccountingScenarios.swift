@@ -374,6 +374,66 @@ enum ClaudeTelemetryAccountingScenarios {
                 try require(!bytes.contains("Synthetic fixture"), "Transcript content leaked into export")
             }
         }
+        await check("Telemetry accounting: multi-day cost-state carves dated unlinked events and ignores legacy 2.1.332 requestless duplicates") {
+            let rates: [String: [String: Double]] = [
+                model: ["inputCostPerToken": 4e-6, "outputCostPerToken": 2e-5, "cacheReadInputTokenCost": 2e-7, "cacheCreationInputTokenCost": 5e-6]
+            ]
+            let d1 = TranscriptJSON.date("2026-12-18T18:00:00Z")!
+            let d2 = TranscriptJSON.date("2026-12-19T14:00:00Z")!
+            let day1 = UsageDay(date: d1, timezone: "UTC")
+            let day2 = UsageDay(date: d2, timezone: "UTC")
+
+            // 1. Legacy 2.1.332 requestless OTel events on a complete single-day transcript do not trigger false telemetryAmbiguous.
+            let complete21332 = try decode([row("req-1", tokens: [10, 50, 1000, 0], at: d1)])
+            var legacyEvent = event("ignored", tokens: [10, 50, 1000, 0], at: d1)
+            legacyEvent.requestID = nil
+            legacyEvent.claudeVersion = "2.1.332"
+            let legacyRecovered = ClaudeTelemetryAccounting.recover(complete21332, sessionID: sid, events: [legacyEvent], day: day1, rates: rates)
+            try require(!legacyRecovered.usageUncertain && !legacyRecovered.usageIsUncertain(on: day1),
+                        "Legacy 2.1.332 requestless OTel event poisoned a complete transcript")
+
+            // 2. Multi-day cost-state carves dated unlinked OTel subagent calls onto their exact day without double-counting,
+            // and ignores requestless proxy events already covered by cost-state.
+            let snapshot: [String: Any] = [
+                "type": "cost-state", "sessionId": sid,
+                "modelUsage": [model: [
+                    "inputTokens": 2300, "outputTokens": 250, "cacheReadInputTokens": 30000, "cacheCreationInputTokens": 500,
+                    "cacheCreationEphemeral5mInputTokens": 500, "cacheCreationEphemeral1hInputTokens": 0,
+                    "webSearchRequests": 0, "costUSD": 0.0227
+                ]]
+            ]
+            var r1 = row("m1", tokens: [100, 100, 10000, 0], at: d1)
+            r1["message"] = ["id": "m1", "role": "assistant", "model": model, "stop_reason": "end_turn",
+                             "content": [["type": "text", "text": "Synthetic"]],
+                             "usage": ["input_tokens": 100, "output_tokens": 100, "cache_read_input_tokens": 10000, "cache_creation_input_tokens": 0, "speed": "standard"]]
+            var r2 = row("m2", tokens: [200, 100, 10000, 0], at: d2)
+            r2["message"] = ["id": "m2", "role": "assistant", "model": model, "stop_reason": "end_turn",
+                             "content": [["type": "text", "text": "Synthetic"]],
+                             "usage": ["input_tokens": 200, "output_tokens": 100, "cache_read_input_tokens": 10000, "cache_creation_input_tokens": 0, "speed": "standard"]]
+            let multi = try decode([r1, r2, snapshot])
+            // Remainder before telemetry = [2000, 50, 10000, 500].
+            // Dated unlinked subagent event on Day 1 owns [1500, 30, 6000, 500] (cost = 1500*4e-6 + 30*2e-5 + 6000*2e-7 + 500*5e-6 = 0.0103).
+            var subDay1 = event("sub-d1", tokens: [1500, 30, 6000, 500], at: d1.addingTimeInterval(30))
+            subDay1.costUSD = "0.0103"
+            var coveredRequestless = event("proxy", tokens: [50, 5, 1000, 0], at: d1.addingTimeInterval(60))
+            coveredRequestless.requestID = nil
+            coveredRequestless.claudeVersion = "2.1.333"
+
+            var recoveredMulti = ClaudeTelemetryAccounting.recover(multi, sessionID: sid, events: [
+                event("m1", tokens: [100, 100, 10000, 0], at: d1),
+                subDay1,
+                coveredRequestless,
+                event("m2", tokens: [200, 100, 10000, 0], at: d2)
+            ], rates: rates, timezone: "UTC")
+            try require(!recoveredMulti.usageUncertain, "Covered requestless proxy event flagged telemetryAmbiguous")
+            ClaudeSessionAccounting.distributeRemainders(&recoveredMulti, timezone: "UTC")
+            let sum1 = TranscriptUsageSummary(transcript: recoveredMulti, day: day1, policy: .init())
+            let sum2 = TranscriptUsageSummary(transcript: recoveredMulti, day: day2, policy: .init())
+            try require(tokens(sum1.reported + sum2.reported) == [2300, 250, 30000, 500],
+                        "Carving dated OTel event from multi-day cost-state double-counted or lost tokens: \(tokens(sum1.reported + sum2.reported))")
+            try require(sum1.reported.cacheCreate == 500 && sum2.reported.cacheCreate == 0,
+                        "Dated Day 1 subagent cache write was not pinned to Day 1")
+        }
     }
 
     static func liveCheck(executablePath: String) async throws {

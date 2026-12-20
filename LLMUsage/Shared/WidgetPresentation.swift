@@ -28,6 +28,8 @@ struct WidgetSnapshot: Codable, Equatable, Sendable {
                 var row = session
                 row.projectPath = nil
                 row.modelBreakdowns = []
+                row.backgroundAllocations = nil
+                row.costDiagnostics = nil
                 row.usage.reportedAmounts = nil
                 row.models = Array(row.models.prefix(8)).map { String($0.prefix(256)) }
                 return row
@@ -102,6 +104,7 @@ struct WidgetPresentation: Codable, Equatable, Sendable {
                     var result = problem
                     result.models = []
                     result.missingDays = []
+                    result.costDiagnostics = nil
                     result.legacyMessage = result.legacyMessage.map { String($0.prefix(512)) }
                     // Widget links open full diagnostics in the app. Do not copy
                     // CLI stderr, transcript content or local paths into this file.

@@ -283,7 +283,7 @@ struct ClaudeTelemetryExportView: View {
                         try Task.checkCancellation()
                         let session = UsageSession(id: sid, models: [], usage: .zero)
                         if let transcript = try? await TranscriptService().load(session: session) {
-                            transcripts[sid] = (try? await TranscriptCostService().price(transcript, source: "claude", customPath: "", pricingKey: key)) ?? transcript
+                            transcripts[sid] = (try? await TranscriptCostService().price(transcript, source: "claude", customPath: "", pricingKey: key, timezone: selection.timezone, distributeMultiDayRemainders: false)) ?? transcript
                         }
                     }
                     return try ClaudeTelemetryExporter.make(snapshot: snapshot, selection: selection, transcripts: transcripts, appVersion: version,

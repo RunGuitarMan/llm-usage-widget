@@ -16,9 +16,14 @@ struct UsageWidgetContent: View {
     var problems: [UsageProblem] = []
 
     var destination: URL {
-        if (family == .systemSmall || snapshot == nil), let first = problems.first { return UsageRoute.problem(first.reference).url }
-        if snapshot == nil && history == nil { return UsageRoute.settings.url }
-        return variant == .sessions ? snapshot.map { UsageRoute.datedSessions($0.day).url } ?? UsageRoute.sessions.url : UsageRoute.overview.url
+        UsageRoute.widgetDestination(
+            isSmallFamily: family == .systemSmall,
+            hasSnapshot: snapshot != nil,
+            hasHistory: history != nil,
+            sessionsDay: snapshot?.day,
+            isSessionsVariant: variant == .sessions,
+            problems: problems
+        ).url
     }
 
     var body: some View {
