@@ -55,13 +55,14 @@ struct TranscriptRow: Identifiable, Sendable {
 }
 
 enum TranscriptEventFilter: String, CaseIterable, Identifiable, Sendable {
-    case all, thinking, tools, errors
+    case all, thinking, tools, problematicTools, errors
     var id: String { rawValue }
     var title: String {
         switch self {
         case .all: return L10n.text("Все события")
         case .thinking: return L10n.text("Только размышления")
         case .tools: return L10n.text("Только вызовы")
+        case .problematicTools: return L10n.text("Проблемные вызовы")
         case .errors: return L10n.text("Только ошибки")
         }
     }
@@ -70,6 +71,7 @@ enum TranscriptEventFilter: String, CaseIterable, Identifiable, Sendable {
         case .all: return true
         case .thinking: return event.kind == .thinking || event.thinking != nil
         case .tools: return event.kind == .tool
+        case .problematicTools: return event.kind == .tool && (event.isError || event.toolIssue != nil)
         case .errors: return event.isError
         }
     }
@@ -126,7 +128,8 @@ struct TranscriptSearchResult: Sendable {
                     event.output,
                     event.model ?? "",
                     event.effort ?? "",
-                    event.thinking?.text ?? ""
+                    event.thinking?.text ?? "",
+                    event.toolIssue?.searchableText ?? ""
                 ] + (event.service?.facts ?? []))
                     .contains { !$0.isEmpty && $0.localizedCaseInsensitiveContains(request.query) }
                 if !matches {

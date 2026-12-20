@@ -335,17 +335,18 @@ struct TranscriptEvent: Identifiable, Sendable {
     var isToolResultOnly = false
     var timing: TranscriptTiming?
     var service: TranscriptServiceEvent?
+    var toolIssue: TranscriptToolIssue?
     var isHiddenContext: Bool { kind == .context && service == nil }
     var origin: String? { records.compactMap(\.origin).first.map { ($0 as NSString).lastPathComponent } }
     var raw: String { records.map(\.text).joined(separator: "\n\n") }
 
     init(id: String, kind: TranscriptKind, title: String, text: String = "", input: String = "",
          output: String = "", timestamp: Date? = nil, model: String? = nil, effort: String? = nil,
-         thinking: TranscriptThinking? = nil, callID: String? = nil,
+         thinking: TranscriptThinking? = nil, toolIssue: TranscriptToolIssue? = nil, callID: String? = nil,
          isError: Bool = false, hasResult: Bool = false, raw: String = "") {
         self.id = id; self.kind = kind; self.title = title; self.text = text
         self.input = input; self.output = output; self.timestamp = timestamp
-        self.model = model; self.effort = effort; self.thinking = thinking
+        self.model = model; self.effort = effort; self.thinking = thinking; self.toolIssue = toolIssue
         self.callID = callID; self.isError = isError; self.hasResult = hasResult
         if !raw.isEmpty { records = [TranscriptRecord(text: raw)] }
     }
@@ -369,12 +370,12 @@ struct TranscriptEvent: Identifiable, Sendable {
     }
 
     var searchableText: String {
-        ([title, text, input, output, model ?? "", effort ?? "", thinking?.text ?? "", raw] + (service?.facts ?? []))
+        ([title, text, input, output, model ?? "", effort ?? "", thinking?.text ?? "", toolIssue?.searchableText ?? "", raw] + (service?.facts ?? []))
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
     }
     func matches(_ query: String) -> Bool {
-        ([title, text, input, output, model ?? "", effort ?? "", thinking?.text ?? ""] + (service?.facts ?? []))
+        ([title, text, input, output, model ?? "", effort ?? "", thinking?.text ?? "", toolIssue?.searchableText ?? ""] + (service?.facts ?? []))
             .contains { $0.localizedCaseInsensitiveContains(query) }
             || records.contains { $0.text.localizedCaseInsensitiveContains(query) }
     }
@@ -433,6 +434,7 @@ struct SessionTranscript: Sendable {
                 parts.append("effort: \(effort)")
             }
             if let thinking = event.thinking { parts.append(thinking.exportText) }
+            if let issue = event.toolIssue { parts.append("\(issue.kind.title): \(issue.reason)") }
             if let timing = event.timing { parts.append(timing.exportText) }
             if let service = event.service, !service.facts.isEmpty { parts.append(service.facts.joined(separator: " · ")) }
             if !event.text.isEmpty { parts.append(event.text) }
@@ -929,7 +931,8 @@ struct TranscriptDecoder {
             } else { events.append(event) }
         }
         codexFallbacks.removeAll()
-        return events.sorted { (Int($0.id) ?? 0) < (Int($1.id) ?? 0) }
+        let ordered = events.sorted { (Int($0.id) ?? 0) < (Int($1.id) ?? 0) }
+        return TranscriptToolDiagnostics.annotate(SessionTranscript(events: ordered)).events
     }
 
     private mutating func make(_ kind: TranscriptKind, text: String = "", raw: TranscriptRecord?, timestamp: Date?) -> TranscriptEvent {

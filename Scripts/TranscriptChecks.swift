@@ -304,5 +304,91 @@ private struct TranscriptCheckFailure: Error, CustomStringConvertible { var desc
             let byEffort = try TranscriptSearchResult.evaluate(.init(transcript: transcript, query: "xhigh"))
             try require(byEffort.eventCount >= 3, "Search did not index effort level")
         }
+        await check("Chat: static tool waste diagnostics detect all 6 categories without false positives") {
+            let lines = [
+                // 1. Clean Read of source code containing error keywords literally -> MUST NOT trigger false positive
+                #"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t_read_ok","name":"Read","input":{"file_path":"Sources/Parser.swift"}}]}}"#,
+                #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t_read_ok","content":"// zsh:1: command not found: rg\n// ModuleNotFoundError: No module named 'PIL'\n// HTTP 404 Not Found\n// No such file or directory"}]}}"#,
+                // 2. Clean Read of PNG image with empty text -> MUST NOT trigger emptyProbe
+                #"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t_img","name":"Read","input":{"file_path":"design/mockup.png"}}]}}"#,
+                #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t_img","content":""}]}}"#,
+                // 3. Clean silent mutating Bash (mkdir/rm) -> MUST NOT trigger emptyProbe
+                #"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t_mkdir","name":"Bash","input":{"command":"mkdir -p /tmp/demo && rm -f /tmp/demo/old"}}]}}"#,
+                #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t_mkdir","content":""}]}}"#,
+                // 4. Clean grep searching for error strings -> MUST NOT trigger environmentMismatch
+                #"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t_grep_code","name":"Bash","input":{"command":"grep -rn 'command not found' Sources/"}}]}}"#,
+                #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t_grep_code","content":"Sources/Parser.swift:1: command not found: rg"}]}}"#,
+                // 5. Volatile screenshot MCP called twice -> MUST NOT trigger redundantDuplicate
+                #"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t_shot1","name":"mcp__figwright__get_screenshot","input":{"nodeId":"1:2"}}]}}"#,
+                #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t_shot1","content":"ok"}]}}"#,
+                #"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t_shot2","name":"mcp__figwright__get_screenshot","input":{"nodeId":"1:2"}}]}}"#,
+                #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t_shot2","content":"ok"}]}}"#,
+                // 6. Read -> Edit -> Read on Target.swift -> post-edit Read MUST NOT trigger redundantDuplicate
+                #"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t_target1","name":"Read","input":{"file_path":"Sources/Target.swift"}}]}}"#,
+                #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t_target1","content":"let a = 1"}]}}"#,
+                #"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t_edit","name":"Edit","input":{"file_path":"Sources/Target.swift","old_string":"1","new_string":"2"}}]}}"#,
+                #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t_edit","content":"Updated"}]}}"#,
+                #"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t_target2","name":"Read","input":{"file_path":"Sources/Target.swift"}}]}}"#,
+                #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t_target2","content":"let a = 2"}]}}"#,
+                // 7. Redundant duplicate Read on Target.swift WITHOUT intervening Edit -> MUST trigger .redundantDuplicate
+                #"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t_target_dup","name":"Read","input":{"file_path":"Sources/Target.swift"}}]}}"#,
+                #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t_target_dup","content":"let a = 2"}]}}"#,
+                // 8. Context bloat (exceeds maximum allowed tokens with is_error=false) -> .contextBloat
+                #"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t_bloat","name":"mcp__figwright__scan_text_nodes","input":{}}]}}"#,
+                #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t_bloat","content":"Error: result (702,835 characters across 1 line) exceeds maximum allowed tokens. Output has been saved to /tmp/out.txt"}]}}"#,
+                // 9. Environment mismatch (missing utility masked by pipe/true, is_error=false) -> .environmentMismatch
+                #"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t_env","name":"Bash","input":{"command":"which magick || true"}}]}}"#,
+                #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t_env","content":"magick not found"}]}}"#,
+                // 10. Missing target (HTTP 404 in WebFetch, is_error=false) -> .missingTarget
+                #"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t_404","name":"WebFetch","input":{"url":"https://example.com/missing"}}]}}"#,
+                #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t_404","content":"The server returned HTTP 404 Not Found.\nThe response body was not retrieved."}]}}"#,
+                // 11. Empty probe (Glob returning No files found, is_error=false) -> .emptyProbe
+                #"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t_glob","name":"Glob","input":{"pattern":"**/NonExistentWidget.swift"}}]}}"#,
+                #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t_glob","content":"No files found"}]}}"#,
+                // 12. Explicit failure (is_error=true) -> .explicitError
+                #"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t_fail","name":"Bash","input":{"command":"false"}}]}}"#,
+                #"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t_fail","is_error":true,"content":"Exit code 1"}]}}"#
+            ].joined(separator: "\n")
+
+            let events = try decode("claude", lines)
+            let byCall = Dictionary(uniqueKeysWithValues: events.compactMap { e in e.callID.map { ($0, e) } })
+
+            for cleanID in ["t_read_ok", "t_img", "t_mkdir", "t_grep_code", "t_shot1", "t_shot2", "t_target1", "t_edit", "t_target2"] {
+                try require(byCall[cleanID]?.toolIssue == nil && byCall[cleanID]?.isError == false,
+                            "False positive tool issue on \(cleanID): \(String(describing: byCall[cleanID]?.toolIssue))")
+            }
+
+            try require(byCall["t_target_dup"]?.toolIssue?.kind == .redundantDuplicate
+                && byCall["t_target_dup"]?.toolIssue?.duplicateEventID == byCall["t_target2"]?.id
+                && byCall["t_target_dup"]?.isError == false,
+                "Redundant duplicate Read not linked to prior post-edit Read")
+            try require(byCall["t_bloat"]?.toolIssue?.kind == .contextBloat && byCall["t_bloat"]?.isError == false,
+                        "MCP token overflow not flagged as contextBloat")
+            try require(byCall["t_env"]?.toolIssue?.kind == .environmentMismatch && byCall["t_env"]?.toolIssue?.detail == "magick",
+                        "Missing CLI utility not flagged as environmentMismatch")
+            try require(byCall["t_404"]?.toolIssue?.kind == .missingTarget && byCall["t_404"]?.toolIssue?.detail == "HTTP 404",
+                        "WebFetch 404 not flagged as missingTarget")
+            try require(byCall["t_glob"]?.toolIssue?.kind == .emptyProbe,
+                        "Zero-match Glob not flagged as emptyProbe")
+            try require(byCall["t_fail"]?.toolIssue?.kind == .explicitError && byCall["t_fail"]?.isError == true,
+                        "Explicit tool error lost")
+
+            let transcript = SessionTranscript(events: events)
+            let problematic = try TranscriptSearchResult.evaluate(.init(transcript: transcript, filter: .problematicTools))
+            let hardErrors = try TranscriptSearchResult.evaluate(.init(transcript: transcript, filter: .errors))
+            try require(problematic.eventCount == 6 && hardErrors.eventCount == 1,
+                        "Filter mismatch: problematic=\(problematic.eventCount), errors=\(hardErrors.eventCount)")
+
+            // Verify live English relocalization without re-decoding
+            let savedLang = L10n.preference
+            defer { L10n.preference = savedLang }
+            L10n.preference = .english
+            for callID in ["t_target_dup", "t_bloat", "t_env", "t_404", "t_glob", "t_fail"] {
+                let issue = byCall[callID]!.toolIssue!
+                let combined = issue.kind.title + " " + issue.kind.shortBadgeTitle + " " + issue.reason
+                try require(combined.range(of: #"[А-Яа-яЁё]"#, options: .regularExpression) == nil,
+                            "Russian text leaked into English tool issue for \(callID): \(combined)")
+            }
+        }
     }
 }

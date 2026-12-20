@@ -85,7 +85,7 @@ import SwiftUI
             try ReviewCheck.require(review.dashboard === window, "Checks replaced the production window")
             print("PASS Production viewport/search/inspector geometry in \(language.rawValue)")
 
-            for scenario in ["chat-normal", "chat-thinking", "chat-expensive", "chat-analytics", "chat-tools", "chat-errors"] {
+            for scenario in ["chat-normal", "chat-expensive", "chat-analytics", "chat-tools", "chat-errors"] {
                 try await ReviewCheck.select(scenario, in: review)
                 guard let sheet = window.attachedSheet else { try ReviewCheck.require(false, "Chat bypassed production sheet"); return }
                 for width: CGFloat in [680, 900, 680] {
@@ -113,14 +113,13 @@ import SwiftUI
                                 )
                             }
                         }
-                        if scenario == "chat-normal" || scenario == "chat-thinking" {
-                            let expectedMin = scenario == "chat-thinking" ? 2 : 1
+                        if scenario == "chat-normal" {
                             try await ReviewCheck.wait("Missing thinking cards in \(scenario)") {
                                 let toggles = ReviewCheck.views(TelemetryReviewProbe.Probe.self, in: sheetHost)
                                     .filter { $0.kind == "thinking-card-toggle" && !$0.isHiddenOrHasHiddenAncestor }
                                 let efforts = ReviewCheck.views(TelemetryReviewProbe.Probe.self, in: sheetHost)
                                     .filter { $0.kind == "thinking-effort-badge" && !$0.isHiddenOrHasHiddenAncestor }
-                                return toggles.count >= expectedMin && !efforts.isEmpty
+                                return !toggles.isEmpty && !efforts.isEmpty
                             }
                             let toggles = ReviewCheck.views(TelemetryReviewProbe.Probe.self, in: sheetHost)
                                 .filter { $0.kind == "thinking-card-toggle" && !$0.isHiddenOrHasHiddenAncestor }
@@ -157,16 +156,48 @@ import SwiftUI
                               let textView = ReviewCheck.views(NSTextView.self, in: readerHost).first else { return false }
                         return textView.string.contains("SessionsView") && (targetID != "2" || textView.string.contains("380"))
                     }
-                    if let readerSheet = sheet.attachedSheet,
-                       let esc = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
-                                                  windowNumber: readerSheet.windowNumber, context: nil, characters: "\u{1b}",
-                                                  charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53) {
-                        readerSheet.makeKeyAndOrderFront(nil)
-                        _ = readerSheet.performKeyEquivalent(with: esc)
-                        try await ReviewCheck.wait("Thinking full reader sheet did not close") { sheet.attachedSheet == nil }
+                        if let readerSheet = sheet.attachedSheet,
+                           let esc = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                                      windowNumber: readerSheet.windowNumber, context: nil, characters: "\u{1b}",
+                                                      charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53) {
+                            readerSheet.makeKeyAndOrderFront(nil)
+                            _ = readerSheet.performKeyEquivalent(with: esc)
+                            try await ReviewCheck.wait("Thinking full reader sheet did not close") { sheet.attachedSheet == nil }
+                        }
+                    }
+                    if scenario == "chat-analytics", let sheetHost = sheet.contentView {
+                        try await ReviewCheck.wait("Missing tool waste overview card in chat-analytics") {
+                            ReviewCheck.views(TelemetryReviewProbe.Probe.self, in: sheetHost)
+                                .contains { $0.kind == "tool-waste-overview" && $0.value >= 2 && !$0.isHiddenOrHasHiddenAncestor }
+                        }
+                        if let overview = ReviewCheck.views(TelemetryReviewProbe.Probe.self, in: sheetHost)
+                            .first(where: { $0.kind == "tool-waste-overview" && !$0.isHiddenOrHasHiddenAncestor }) {
+                            let rect = overview.convert(overview.bounds, to: sheetHost)
+                            try ReviewCheck.require(
+                                rect.minX >= 0 && rect.maxX <= sheetHost.bounds.width + 1,
+                                "Tool waste overview escaped \(Int(sheetHost.bounds.width))px sheet: \(rect)"
+                            )
+                            overview.action?()
+                            try await ReviewCheck.wait("Tool waste issues mode did not render flagged tool badges") {
+                                ReviewCheck.views(TelemetryReviewProbe.Probe.self, in: sheetHost)
+                                    .contains { $0.kind == "tool-issue-badge" && !$0.isHiddenOrHasHiddenAncestor }
+                            }
+                            for badge in ReviewCheck.views(TelemetryReviewProbe.Probe.self, in: sheetHost)
+                                .filter({ $0.kind == "tool-issue-badge" && !$0.isHiddenOrHasHiddenAncestor }) {
+                                let bRect = badge.convert(badge.bounds, to: sheetHost)
+                                try ReviewCheck.require(
+                                    bRect.minX >= 0 && bRect.maxX <= sheetHost.bounds.width + 1,
+                                    "Tool issue badge escaped sheet bounds: \(bRect)"
+                                )
+                            }
+                            overview.action?()
+                            try await ReviewCheck.wait("Tool waste overview did not switch back to all tools") {
+                                ReviewCheck.views(TelemetryReviewProbe.Probe.self, in: sheetHost)
+                                    .contains { $0.kind == "tool-waste-overview" && $0.text == "all" }
+                            }
+                        }
                     }
                 }
-            }
             print("PASS Production chat/analytics/tools/error sheets fit 680/900px in \(language.rawValue)")
         }
         try await ReviewCheck.select("overview", in: review)

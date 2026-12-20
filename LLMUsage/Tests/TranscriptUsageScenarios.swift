@@ -285,6 +285,30 @@ private struct TranscriptUsageFailure: Error, CustomStringConvertible { var desc
                 && abs((geminiReply?.thinking?.shareOfOutput ?? 0) - 0.6) < 1e-9,
                 "Gemini separate thoughts tokens produced wrong output share")
         }
+        await check("Chat usage: tool waste summary separates pure-waste turns from mixed turns") {
+            let sessionText = [
+                #"{"type":"user","timestamp":"2026-10-01T12:00:00Z","message":{"role":"user","content":"Find widget view"}}"#,
+                // Request 1 (500 tokens): pure waste turn (thinking + blind empty Glob, no assistant text or clean tool)
+                #"{"type":"assistant","timestamp":"2026-10-01T12:00:01Z","requestId":"w1","message":{"id":"mw1","role":"assistant","model":"claude-opus-5-5","content":[{"type":"thinking","thinking":"Guessing path"},{"type":"tool_use","id":"tw1","name":"Glob","input":{"pattern":"**/GuessedWidget.swift"}}],"usage":{"input_tokens":400,"output_tokens":100,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+                #"{"type":"user","timestamp":"2026-10-01T12:00:02Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tw1","content":"No files found"}]}}"#,
+                // Request 2 (700 tokens): mixed turn (1 clean Read + 1 empty Grep)
+                #"{"type":"assistant","timestamp":"2026-10-01T12:00:03Z","requestId":"w2","message":{"id":"mw2","role":"assistant","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"tw2a","name":"Read","input":{"file_path":"Widget.swift"}},{"type":"tool_use","id":"tw2b","name":"Grep","input":{"pattern":"NonExistentSymbol"}}],"usage":{"input_tokens":550,"output_tokens":150,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#,
+                #"{"type":"user","timestamp":"2026-10-01T12:00:04Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tw2a","content":"struct Widget {}"},{"type":"tool_result","tool_use_id":"tw2b","content":"No matches found"}]}}"#,
+                // Request 3 (300 tokens): clean final answer
+                #"{"type":"assistant","timestamp":"2026-10-01T12:00:05Z","requestId":"w3","message":{"id":"mw3","role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"Found Widget.swift."}],"usage":{"input_tokens":250,"output_tokens":50,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#
+            ].joined(separator: "\n")
+
+            let transcript = try decode("claude", sessionText)
+            let summary = TranscriptUsageSummary(transcript: transcript, day: nil, policy: .init())
+            let waste = summary.toolWaste
+            try require(waste.totalToolCalls == 3 && waste.flaggedCount == 2 && waste.softIssueCount == 2,
+                        "Unexpected tool waste counts: total=\(waste.totalToolCalls), flagged=\(waste.flaggedCount)")
+            try require(waste.pureWasteRequestCount == 1 && waste.pureWasteUsage.total == 500,
+                        "Pure-waste turn tokens miscounted: \(waste.pureWasteRequestCount), \(waste.pureWasteUsage.total)")
+            try require(waste.mixedAffectedRequestCount == 1 && waste.mixedAffectedUsage.total == 700,
+                        "Mixed turn tokens miscounted: \(waste.mixedAffectedRequestCount), \(waste.mixedAffectedUsage.total)")
+            try require(waste.estimatedContextBloatTokens > 0, "Context bloat estimate missing")
+        }
         await check("Chat usage: replayed Codex prefix excluded and missing parent is explicit") {
             let parent = try decode("codex", codex)
             let fork = #"{"type":"session_meta","timestamp":"2026-10-01T13:00:00Z","payload":{"forked_from_id":"parent"}}"# + "\n" + codex

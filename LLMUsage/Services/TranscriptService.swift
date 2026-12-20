@@ -55,6 +55,7 @@ struct TranscriptService: Sendable {
             transcript = try TranscriptUsageParser.annotate(transcript, source: session.sourceID, parent: parent)
             if session.sourceID == "claude" { transcript.claudeSessionID = ClaudeTelemetrySanitizer.session(session.rawID) }
             transcript = try TranscriptTimingParser.annotate(transcript, source: session.sourceID)
+            transcript = TranscriptToolDiagnostics.annotate(transcript)
             return transcript
         }
         return try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })

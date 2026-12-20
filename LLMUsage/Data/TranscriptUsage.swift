@@ -70,6 +70,7 @@ struct TranscriptUsageSummary: Sendable {
     var totalReasoningTokens: Int64 = 0
     var includedReasoningTokens: Int64 = 0
     var tools: [TranscriptToolSummary] = []
+    var toolWaste = TranscriptToolWasteSummary()
     var unknownDates = 0
     var selectedDay: UsageDay?
 
@@ -124,6 +125,7 @@ struct TranscriptUsageSummary: Sendable {
             groups[name] = group
         }
         tools = groups.values.sorted { $0.count == $1.count ? $0.id < $1.id : $0.count > $1.count }
+        toolWaste = TranscriptToolDiagnostics.summarize(transcript: transcript, requests: requests, day: day)
     }
 
     func reconciles(with expected: TokenUsage, transcript: SessionTranscript) -> Bool {

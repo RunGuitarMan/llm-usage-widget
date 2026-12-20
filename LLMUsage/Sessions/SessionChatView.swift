@@ -127,8 +127,12 @@ struct SessionChatView: View {
         .frame(minWidth: 680, idealWidth: 900, maxWidth: .infinity, minHeight: 520, idealHeight: 740, maxHeight: .infinity)
         .onAppear {
             guard let kind = ManualReviewController.active?.chatKind else { return }
-            view = kind == "expensive" ? .expensive : kind == "analytics" ? .tools : .chat
-            filter = ["errors", "service-errors"].contains(kind) ? .errors : kind == "tools" ? .tools : kind == "thinking" ? .thinking : .all
+            view = kind == "expensive" ? .expensive : ["analytics", "waste"].contains(kind) ? .tools : .chat
+            filter = ["errors", "service-errors"].contains(kind) ? .errors
+                : kind == "problematic" ? .problematicTools
+                : kind == "tools" ? .tools
+                : kind == "thinking" ? .thinking
+                : .all
             expandedTools = kind == "tools" ? ["3", "4", "7"] : []
             expandedThinking = []
             search = kind == "search" ? "поиск" : ""
@@ -308,11 +312,12 @@ struct SessionChatView: View {
                         if rows.isEmpty {
                             EmptyUsageView(title: !search.isEmpty ? L10n.text("Совпадений нет")
                                 : filter == .errors ? L10n.text("Ошибок не найдено")
+                                : filter == .problematicTools ? L10n.text("Проблемных вызовов не найдено")
                                 : filter == .thinking ? L10n.text("Размышлений не найдено")
                                 : filter == .tools ? L10n.text("Вызовов не найдено") : L10n.text("Нет сообщений для показа"),
                                 message: !search.isEmpty ? L10n.text("Попробуйте другое слово или часть команды.")
                                 : filter == .all ? L10n.text("Откройте служебные события в меню, чтобы изучить доступные записи.") : "",
-                                symbol: filter == .errors && search.isEmpty ? "checkmark.circle" : filter == .thinking && search.isEmpty ? "brain" : "magnifyingglass")
+                                symbol: (filter == .errors || filter == .problematicTools) && search.isEmpty ? "checkmark.circle" : filter == .thinking && search.isEmpty ? "brain" : "magnifyingglass")
                         }
                         ForEach(rows) { row in
                             if row.isContext {
@@ -523,6 +528,12 @@ struct SessionChatView: View {
     private func toolRow(_ event: TranscriptEvent) -> some View {
         let model = resolvedModel(for: event)
         let effort = resolvedEffort(for: event, model: model)
+        let softIssue = event.isError ? nil : event.toolIssue
+        let strokeColor: Color = {
+            if event.isError { return Color.orange.opacity(0.5) }
+            if let softIssue { return TranscriptToolIssueStyle.tint(for: softIssue.kind).opacity(0.35) }
+            return UsageStyle.stroke
+        }()
         return VStack(alignment: .leading, spacing: 10) {
         if let thinking = event.thinking {
             TranscriptThinkingCard(
@@ -546,13 +557,14 @@ struct SessionChatView: View {
             }.id(search).padding(.top, 12)
         } label: {
             HStack(spacing: 9) {
-                Image(systemName: event.isError ? "exclamationmark.circle" : "terminal")
-                    .foregroundStyle(event.isError ? Color.orange : Color.secondary)
+                Image(systemName: event.isError ? "exclamationmark.circle" : softIssue != nil ? "exclamationmark.triangle" : "terminal")
+                    .foregroundStyle(event.isError ? Color.orange : softIssue.map { TranscriptToolIssueStyle.tint(for: $0.kind) } ?? Color.secondary)
                 Text(event.title).fontWeight(.medium).lineLimit(1)
                 if let summary = event.toolSummary {
                     Text(summary).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 }
                 if event.isError { Text(L10n.text("Ошибка")).foregroundStyle(.orange) }
+                else if let softIssue { TranscriptToolIssueBadge(issue: softIssue) }
                 else if event.hasResult { Image(systemName: "checkmark.circle").foregroundStyle(.green).help(L10n.text("Результат получен")) }
                 else { Image(systemName: "circle.dotted").foregroundStyle(.secondary).help(L10n.text("Результат не записан в журнале.")) }
                 Spacer(minLength: 4)
@@ -560,6 +572,9 @@ struct SessionChatView: View {
             }.font(.system(size: 12))
         }
         .disclosureGroupStyle(WholeRowDisclosureStyle())
+        if let softIssue {
+            TranscriptToolIssueBanner(issue: softIssue, jump: navigate)
+        }
         if model != nil || effort != nil || event.origin != nil {
             HStack(spacing: 6) {
                 if let model { TranscriptModelChip(model: model) }
@@ -572,7 +587,7 @@ struct SessionChatView: View {
         }
         .padding(12)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(event.isError ? Color.orange.opacity(0.5) : UsageStyle.stroke))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(strokeColor))
     }
 
     private func contextGroup(_ events: [TranscriptEvent]) -> some View {
@@ -944,6 +959,7 @@ enum TranscriptPreview {
                 raw: "{\"role\":\"assistant\",\"model\":\"claude-opus-4-6\",\"effort\":\"high\"}"
             ),
             .init(id: "3", kind: .tool, title: "Read", input: "{\n  \"file_path\": \"LLMUsage/Sessions/SessionsView.swift\"\n}", output: "struct SessionsView: View {\n    @ObservedObject var store: UsageStore\n    @State private var search = \"\"\n}", timestamp: time.addingTimeInterval(12), model: "claude-opus-4-6", effort: "high", callID: "toolu_01_read_sessions", hasResult: true, raw: "{\"type\":\"tool_use\",\"name\":\"Read\"}"),
+            .init(id: "9", kind: .tool, title: "Glob", input: "{\n  \"pattern\": \"**/SessionFilterBar.swift\"\n}", output: "No files found", timestamp: time.addingTimeInterval(14), model: "claude-opus-4-6", effort: "high", callID: "toolu_01b_glob_sessions", hasResult: true, raw: "{\"type\":\"tool_use\",\"name\":\"Glob\"}"),
             .init(
                 id: "8",
                 kind: .thinking,
@@ -967,7 +983,7 @@ enum TranscriptPreview {
         ])
         transcript.usageSupported = true
         transcript.requests = [
-            .init(id: "demo-request-1", model: "claude-opus-4-6", timestamp: time.addingTimeInterval(8), eventIDs: ["2", "3"],
+            .init(id: "demo-request-1", model: "claude-opus-4-6", timestamp: time.addingTimeInterval(8), eventIDs: ["2", "3", "9"],
                   billing: .init(tokens: [:]), usage: .init(input: 8400, output: 620, cacheCreate: 2300, cacheRead: 18400, cost: 0.083155),
                   reasoning: 380, effort: "high", priced: true),
             .init(id: "demo-request-2", model: "claude-sonnet-4-6", timestamp: time.addingTimeInterval(19), eventIDs: ["8", "4", "7"],
@@ -986,12 +1002,12 @@ enum TranscriptPreview {
             case "1": transcript.events[index].timing = .init(kind: .processing, start: time,
                 end: time.addingTimeInterval(35), duration: 35, timeToFirstToken: 2.4, outputTokens: 1970, evidence: .recorded)
             case "2": transcript.events[index].timing = .init(kind: .message, start: time.addingTimeInterval(2.4), end: time.addingTimeInterval(8))
-            case "3", "4", "7": transcript.events[index].timing = .init(kind: .tool, duration: 1.35, evidence: .recorded)
+            case "3", "4", "7", "9": transcript.events[index].timing = .init(kind: .tool, duration: 1.35, evidence: .recorded)
             case "5": transcript.events[index].timing = .init(kind: .message, start: time.addingTimeInterval(28), end: time.addingTimeInterval(35))
             default: break
             }
         }
-        return transcript
+        return TranscriptToolDiagnostics.annotate(transcript)
     }
 }
 
