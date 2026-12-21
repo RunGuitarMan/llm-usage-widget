@@ -484,31 +484,31 @@ enum TranscriptUsageParser {
                         }
                     }
                 }
-                // Strictly count `system` / `ui_telemetry` / `nessy-cli.api_response` with `status_code == 200`.
+                // Strictly count `system` / `ui_telemetry` / `nessy.api_response` (and legacy `nessy-cli.api_response`) with `status_code == 200`.
                 // `assistant.usageMetadata` duplicates these counters and must never be summed.
                 guard type == "system",
                       root["subtype"] as? String == "ui_telemetry",
                       let systemPayload = root["systemPayload"] as? [String: Any],
                       let uiEvent = systemPayload["uiEvent"] as? [String: Any],
-                      uiEvent["event.name"] as? String == "nessy-cli.api_response" else { continue }
-                guard let statusRaw = uiEvent["status_code"], number(statusRaw) == 200 else { continue }
+                      NessyUsageService.isAPIResponseEvent(uiEvent["event.name"] as? String) else { continue }
+                guard NessyUsageService.isHTTP200(uiEvent["status_code"]) else { continue }
                 let callDate = (uiEvent["event.timestamp"] as? String).flatMap(FastISO8601.parse) ?? date
                 guard let rawInput = uiEvent["input_token_count"].flatMap(number),
                       let output = uiEvent["output_token_count"].flatMap(number) else {
                     transcript.markUsageUncertain(at: callDate); continue
                 }
                 var rawCached: Int64 = 0
-                if let val = uiEvent["cached_content_token_count"] {
+                if let val = uiEvent["cached_content_token_count"], !(val is NSNull) {
                     guard let parsed = number(val) else { transcript.markUsageUncertain(at: callDate); continue }
                     rawCached = parsed
                 }
                 var thoughts: Int64 = 0
-                if let val = uiEvent["thoughts_token_count"] {
+                if let val = uiEvent["thoughts_token_count"], !(val is NSNull) {
                     guard let parsed = number(val) else { transcript.markUsageUncertain(at: callDate); continue }
                     thoughts = parsed
                 }
                 var rawTotal: Int64?
-                if let val = uiEvent["total_token_count"] {
+                if let val = uiEvent["total_token_count"], !(val is NSNull) {
                     guard let parsed = number(val) else { transcript.markUsageUncertain(at: callDate); continue }
                     rawTotal = parsed
                 }

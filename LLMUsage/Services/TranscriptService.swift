@@ -91,7 +91,7 @@ struct TranscriptService: Sendable {
         var discoveryIncomplete = false
         var databaseFailure: String?
         let fm = FileManager.default
-        let skipped = Set(["node_modules", ".git", "plugins", "skills", "cache", "debug", "file-history", "backups", "memories", "memory", "scratch", "browser_sandbox", "history"])
+        let skipped = Set(["node_modules", ".git", "plugins", "skills", "cache", "debug", "file-history", "backups", "memories", "memory", "scratch", "browser_sandbox", "history", "usage"])
         let antigravitySkipped = Set(["steps", "tasks", "chunks", "media", ".user_uploaded"])
         for root in roots where fm.fileExists(atPath: root.path) {
             let scanRoots: [URL]
@@ -201,6 +201,7 @@ struct TranscriptService: Sendable {
         let preferred = matched.sorted { lhs, rhs in
             func score(_ url: URL) -> Int {
                 if url.lastPathComponent == "context.jsonl" || url.lastPathComponent == "transcript_full.jsonl" { return 0 }
+                if session.sourceID == "nessy" && url.deletingLastPathComponent().lastPathComponent == "chats" { return 0 }
                 if url.lastPathComponent == "wire.jsonl" || url.lastPathComponent == "transcript.jsonl" { return 2 }
                 if url.path.contains("archived_sessions") { return 3 }
                 return 1
@@ -256,9 +257,12 @@ struct TranscriptService: Sendable {
         let targetUUID = leaf.count >= 36 ? UUID(uuidString: String(leaf.suffix(36))) : nil
         guard let targetUUID else { return false }
         let stem = url.deletingPathExtension().lastPathComponent
-        if source == "claude" {
+        if source == "claude" || source == "nessy" {
             if let fileUUID = UUID(uuidString: stem) { return fileUUID != targetUUID }
             let parent = url.deletingLastPathComponent()
+            if let ownerUUID = UUID(uuidString: parent.lastPathComponent) {
+                return ownerUUID != targetUUID
+            }
             if parent.lastPathComponent == "subagents",
                let ownerUUID = UUID(uuidString: parent.deletingLastPathComponent().lastPathComponent) {
                 return ownerUUID != targetUUID

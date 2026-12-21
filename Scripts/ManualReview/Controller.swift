@@ -398,21 +398,21 @@ enum ReviewSize: String, CaseIterable, Identifiable {
              ]], "usageMetadata": ["promptTokenCount": 18400, "candidatesTokenCount": 1200, "thoughtsTokenCount": 1600, "totalTokenCount": 21200, "cachedContentTokenCount": 12000]],
             ["uuid": "s1", "parentUuid": "a1", "sessionId": "02fd6142-32d6-4ced-a5fb-2e0e9ce6f39b", "timestamp": ts(2), "type": "system",
              "subtype": "ui_telemetry", "systemPayload": ["uiEvent": [
-                "event.name": "nessy-cli.api_response", "event.timestamp": ts(2), "response_id": "nessy-review-r1",
-                "model": "tgpt/qwen36-35b-a3b-fp8", "status_code": 200, "duration_ms": 1450,
+                "event.name": "nessy.api_response", "event.timestamp": ts(2), "response_id": "nessy-review-r1",
+                "model": "tgpt/qwen36-35b-a3b-fp8", "status_code": 200, "duration_ms": 1450, "ttft_ms": 320,
                 "input_token_count": 18400, "output_token_count": 1200, "cached_content_token_count": 12000,
                 "thoughts_token_count": 1600, "total_token_count": 21200
              ]]],
             ["uuid": "tc1", "parentUuid": "a1", "sessionId": "02fd6142-32d6-4ced-a5fb-2e0e9ce6f39b", "timestamp": ts(3), "type": "system",
              "subtype": "ui_telemetry", "systemPayload": ["uiEvent": [
-                "event.name": "nessy-cli.tool_call", "event.timestamp": ts(3), "function_name": "run_shell_command",
+                "event.name": "nessy.tool_call", "event.timestamp": ts(3), "function_name": "run_shell_command",
                 "duration_ms": 210, "success": true, "status": "ok"
              ]]],
             ["uuid": "tr1", "parentUuid": "a1", "sessionId": "02fd6142-32d6-4ced-a5fb-2e0e9ce6f39b", "timestamp": ts(3), "type": "tool_result",
              "message": ["role": "user", "parts": [["functionResponse": ["id": "c1", "name": "run_shell_command", "response": ["output": "{\"healthy\":true,\"workers\":4}"]]]]]],
             ["uuid": "se1", "parentUuid": "tr1", "sessionId": "02fd6142-32d6-4ced-a5fb-2e0e9ce6f39b", "timestamp": ts(4), "type": "system",
              "subtype": "ui_telemetry", "systemPayload": ["uiEvent": [
-                "event.name": "nessy-cli.api_error", "event.timestamp": ts(4), "model": "tgpt/qwen36-35b-a3b-fp8",
+                "event.name": "nessy.api_error", "event.timestamp": ts(4), "model": "tgpt/qwen36-35b-a3b-fp8",
                 "status_code": 503, "duration_ms": 820, "error": "TGPT upstream gateway retry (503)"
              ]]],
             ["uuid": "a2", "parentUuid": "tr1", "sessionId": "02fd6142-32d6-4ced-a5fb-2e0e9ce6f39b", "timestamp": ts(6), "type": "assistant",

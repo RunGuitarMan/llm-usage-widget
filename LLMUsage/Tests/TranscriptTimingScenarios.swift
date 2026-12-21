@@ -292,13 +292,13 @@ private struct TimingFailure: Error, CustomStringConvertible { var description: 
                  ]]],
                 ["uuid": "s1", "parentUuid": "a1", "timestamp": "2026-10-08T10:00:02Z", "type": "system",
                  "subtype": "ui_telemetry", "systemPayload": ["uiEvent": [
-                    "event.name": "nessy-cli.api_response", "event.timestamp": "2026-10-08T10:00:02Z",
+                    "event.name": "nessy.api_response", "event.timestamp": "2026-10-08T10:00:02Z",
                     "response_id": "nt-1", "model": "tgpt/qwen35-397b-a17b-fp8", "status_code": 200,
-                    "duration_ms": 1500, "input_token_count": 1000, "output_token_count": 40, "thoughts_token_count": 60, "total_token_count": 1100
+                    "duration_ms": 1500, "ttft_ms": 300, "input_token_count": 1000, "output_token_count": 40, "thoughts_token_count": 60, "total_token_count": 1100
                  ]]],
                 ["uuid": "tc1", "parentUuid": "a1", "timestamp": "2026-10-08T10:00:03Z", "type": "system",
                  "subtype": "ui_telemetry", "systemPayload": ["uiEvent": [
-                    "event.name": "nessy-cli.tool_call", "event.timestamp": "2026-10-08T10:00:03Z",
+                    "event.name": "nessy.tool_call", "event.timestamp": "2026-10-08T10:00:03Z",
                     "function_name": "run_shell_command", "duration_ms": 350, "success": false, "status": "error"
                  ]]],
                 ["uuid": "tr1", "parentUuid": "a1", "timestamp": "2026-10-08T10:00:03Z", "type": "tool_result",
@@ -320,8 +320,9 @@ private struct TimingFailure: Error, CustomStringConvertible { var description: 
             try require(reply.timing?.duration == 2.5 && reply.timing?.outputTokens == 100 && reply.timing?.evidence == .recorded,
                         "Nessy api_response message timing lost: \(String(describing: reply.timing))")
             let user = value.events.first { $0.kind == .user }!
-            try require(user.timing?.duration == 4.0 && user.timing?.outputTokens == 200 && user.timing?.tokensPerSecond == 50,
-                        "Nessy user turn accumulated processing timing wrong: \(String(describing: user.timing))")
+            try require(user.timing?.duration == 4.0 && user.timing?.timeToFirstToken == 0.3
+                        && user.timing?.outputTokens == 200 && user.timing?.tokensPerSecond == 50,
+                        "Nessy user turn accumulated processing timing or TTFT wrong: \(String(describing: user.timing))")
             let errors = try TranscriptSearchResult.evaluate(.init(transcript: value, filter: .errors))
             try require(errors.eventCount == 1 && errors.analysis?.reported.total == 2400,
                         "Nessy failed tool not searchable under errors filter or altered billing")

@@ -71,14 +71,33 @@ private final class NessyFileMemo: @unchecked Sendable {
 }
 
 /// Reads Nessy CLI JSONL session logs (`~/.nessy/projects/<sanitized-cwd>/chats/<sessionId>.jsonl`).
-/// Counts strictly `system` / `ui_telemetry` / `nessy-cli.api_response` with `status_code == 200`
-/// so duplicate `assistant.usageMetadata` and failed calls are never double-counted.
+/// Counts strictly `system` / `ui_telemetry` / `nessy.api_response` (and legacy `nessy-cli.api_response`)
+/// with `status_code == 200` so duplicate `assistant.usageMetadata` and failed calls are never double-counted.
 enum NessyUsageService {
-    private static let apiResponseNeedle = Data("nessy-cli.api_response".utf8)
+    private static let apiResponseNeedle = Data(".api_response".utf8)
     private static let modelNeedle = Data("\"model\"".utf8)
     private static let skippedDirectories: Set<String> = [
-        "history", "node_modules", ".git", "plugins", "skills", "cache", "debug", "backups", "memory", "memories"
+        "history", "usage", "tmp", "node_modules", ".git", "plugins", "skills", "cache", "debug", "backups", "memory", "memories"
     ]
+
+    static func isAPIResponseEvent(_ name: String?) -> Bool {
+        name == "nessy.api_response" || name == "nessy-cli.api_response"
+    }
+
+    static func isToolCallEvent(_ name: String?) -> Bool {
+        name == "nessy.tool_call" || name == "nessy-cli.tool_call"
+    }
+
+    static func isAPIErrorEvent(_ name: String?) -> Bool {
+        name == "nessy.api_error" || name == "nessy-cli.api_error"
+    }
+
+    static func isHTTP200(_ raw: Any?) -> Bool {
+        guard let raw, !(raw is NSNull) else { return false }
+        if TranscriptUsageParser.number(raw) == 200 { return true }
+        if let text = raw as? String { return text.trimmingCharacters(in: .whitespacesAndNewlines) == "200" }
+        return false
+    }
 
     static func roots(
         home: URL? = nil,
@@ -106,7 +125,7 @@ enum NessyUsageService {
         func appendFile(_ url: URL, projectHint: String?) {
             guard url.pathExtension == "jsonl",
                   !url.lastPathComponent.hasSuffix(".runtime.json"),
-                  url.lastPathComponent != "history.jsonl",
+                  !["history.jsonl", "usage_record.jsonl"].contains(url.lastPathComponent),
                   seenPaths.insert(url.standardizedFileURL.path).inserted else { return }
             results.append((url, projectHint))
         }
@@ -115,21 +134,10 @@ enum NessyUsageService {
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: root.path, isDirectory: &isDir), isDir.boolValue else { continue }
             let projectsDir = root.appendingPathComponent("projects", isDirectory: true)
-            if fm.fileExists(atPath: projectsDir.path, isDirectory: &isDir), isDir.boolValue {
-                let projectFolders = (try? fm.contentsOfDirectory(at: projectsDir, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
-                for projectFolder in projectFolders.prefix(30_000) {
-                    let projectName = projectFolder.lastPathComponent
-                    guard !skippedDirectories.contains(projectName) else { continue }
-                    let chatsDir = projectFolder.appendingPathComponent("chats", isDirectory: true)
-                    if let chatFiles = try? fm.contentsOfDirectory(at: chatsDir, includingPropertiesForKeys: [.isRegularFileKey]) {
-                        for file in chatFiles { appendFile(file, projectHint: projectName) }
-                    }
-                }
-                continue
-            }
-            // Also support NESSY_DATA_DIR pointed directly at `projects/` or a directory of chat logs.
+            let scanBase = (fm.fileExists(atPath: projectsDir.path, isDirectory: &isDir) && isDir.boolValue) ? projectsDir : root
+            let scanningProjects = scanBase == projectsDir
             guard let enumerator = fm.enumerator(
-                at: root,
+                at: scanBase,
                 includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey],
                 options: [],
                 errorHandler: { _, _ in true }
@@ -146,12 +154,24 @@ enum NessyUsageService {
                 guard values.isRegularFile == true else { continue }
                 inspected += 1
                 if inspected > 30_000 { break }
-                let parent = url.deletingLastPathComponent()
-                let hint = parent.lastPathComponent == "chats" ? parent.deletingLastPathComponent().lastPathComponent : nil
+                let hint: String?
+                if scanningProjects {
+                    let rel = url.standardizedFileURL.path.dropFirst(projectsDir.standardizedFileURL.path.count)
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    hint = rel.split(separator: "/").first.map(String.init)
+                } else {
+                    let parent = url.deletingLastPathComponent()
+                    hint = parent.lastPathComponent == "chats" ? parent.deletingLastPathComponent().lastPathComponent : nil
+                }
                 appendFile(url, projectHint: hint)
             }
         }
-        return results.sorted { $0.file.path < $1.file.path }
+        return results.sorted { lhs, rhs in
+            let lChats = lhs.file.deletingLastPathComponent().lastPathComponent == "chats"
+            let rChats = rhs.file.deletingLastPathComponent().lastPathComponent == "chats"
+            if lChats != rChats { return lChats }
+            return lhs.file.path < rhs.file.path
+        }
     }
 
     static func discoverModels(
@@ -365,31 +385,30 @@ enum NessyUsageService {
                       root["subtype"] as? String == "ui_telemetry",
                       let systemPayload = root["systemPayload"] as? [String: Any],
                       let uiEvent = systemPayload["uiEvent"] as? [String: Any],
-                      uiEvent["event.name"] as? String == "nessy-cli.api_response" else { return }
+                      isAPIResponseEvent(uiEvent["event.name"] as? String) else { return }
 
                 let rawModel = (uiEvent["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 if !rawModel.isEmpty { models.insert(rawModel) }
-                guard let statusRaw = uiEvent["status_code"],
-                      TranscriptUsageParser.number(statusRaw) == 200 else { return }
+                guard isHTTP200(uiEvent["status_code"]) else { return }
 
                 guard let rawInput = uiEvent["input_token_count"].flatMap(TranscriptUsageParser.number),
                       let output = uiEvent["output_token_count"].flatMap(TranscriptUsageParser.number) else { return }
                 let rawCached: Int64
-                if let val = uiEvent["cached_content_token_count"] {
+                if let val = uiEvent["cached_content_token_count"], !(val is NSNull) {
                     guard let parsed = TranscriptUsageParser.number(val) else { return }
                     rawCached = parsed
                 } else {
                     rawCached = 0
                 }
                 let thoughts: Int64
-                if let val = uiEvent["thoughts_token_count"] {
+                if let val = uiEvent["thoughts_token_count"], !(val is NSNull) {
                     guard let parsed = TranscriptUsageParser.number(val) else { return }
                     thoughts = parsed
                 } else {
                     thoughts = 0
                 }
                 let rawTotal: Int64?
-                if let val = uiEvent["total_token_count"] {
+                if let val = uiEvent["total_token_count"], !(val is NSNull) {
                     guard let parsed = TranscriptUsageParser.number(val) else { return }
                     rawTotal = parsed
                 } else {

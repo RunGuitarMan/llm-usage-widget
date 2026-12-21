@@ -105,7 +105,7 @@ struct TranscriptServiceEvent: Sendable {
         guard subtype == "ui_telemetry" else { return nil }
         let uiEvent = TranscriptJSON.object(payload["uiEvent"])
         let eventName = uiEvent["event.name"] as? String
-        if eventName == "nessy-cli.api_error" {
+        if NessyUsageService.isAPIErrorEvent(eventName) {
             let service = Self(
                 kind: .apiError,
                 duration: number(uiEvent["duration_ms"]).map { $0 / 1000 }
@@ -115,7 +115,7 @@ struct TranscriptServiceEvent: Sendable {
             let detail = unique([header, errorText(uiEvent["error_message"] ?? uiEvent["error"] ?? uiEvent["message"])])
             return (service, detail, true)
         }
-        if eventName == "nessy-cli.api_response",
+        if NessyUsageService.isAPIResponseEvent(eventName),
            let status = integer(uiEvent["status_code"]), status != 200 {
             let service = Self(
                 kind: .apiError,
