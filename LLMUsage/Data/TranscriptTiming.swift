@@ -282,7 +282,7 @@ enum TranscriptTimingParser {
         for (idx, event) in transcript.events.enumerated() where event.kind == .tool && !event.isToolResultOnly {
             openToolsByName[event.title, default: []].append(idx)
         }
-        var turnDurationByUser: [Int: (duration: Double, count: Int, output: Int64, end: Date?)] = [:]
+        var turnDurationByUser: [Int: (duration: Double, count: Int, output: Int64, ttft: Double?, end: Date?)] = [:]
         var seenResponses = Set<String>()
 
         for record in records {
@@ -293,8 +293,9 @@ enum TranscriptTimingParser {
                   let eventName = uiEvent["event.name"] as? String else { continue }
             let eventDate = date(uiEvent["event.timestamp"]) ?? date(root["timestamp"])
             let duration = milliseconds(uiEvent["duration_ms"])
+            let ttft = milliseconds(uiEvent["ttft_ms"])
 
-            if eventName == "nessy-cli.tool_call",
+            if NessyUsageService.isToolCallEvent(eventName),
                let toolName = (uiEvent["function_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                !toolName.isEmpty {
                 var queue = openToolsByName[toolName] ?? []
@@ -314,8 +315,8 @@ enum TranscriptTimingParser {
                         )
                     }
                 }
-            } else if eventName == "nessy-cli.api_response",
-                      TranscriptUsageParser.number(uiEvent["status_code"] ?? 0) == 200 {
+            } else if NessyUsageService.isAPIResponseEvent(eventName),
+                      NessyUsageService.isHTTP200(uiEvent["status_code"]) {
                 let responseID = (uiEvent["response_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 if !responseID.isEmpty, !seenResponses.insert(responseID).inserted { continue }
                 let out = (uiEvent["output_token_count"].flatMap(TranscriptUsageParser.number) ?? 0)
@@ -333,6 +334,7 @@ enum TranscriptTimingParser {
                                 kind: .message,
                                 end: eventDate,
                                 duration: duration,
+                                timeToFirstToken: ttft,
                                 outputTokens: out > 0 ? out : nil,
                                 evidence: .recorded
                             )
@@ -340,7 +342,8 @@ enum TranscriptTimingParser {
                     }
                 }
                 if let userID = attribution.owners[record.id], let userIdx = userIndexes[userID], let duration {
-                    var current = turnDurationByUser[userIdx] ?? (0, 0, 0, nil)
+                    var current = turnDurationByUser[userIdx] ?? (0, 0, 0, nil, nil)
+                    if current.count == 0, let ttft, ttft > 0 { current.ttft = ttft }
                     current.duration += duration
                     current.count += 1
                     current.output += out
@@ -355,6 +358,7 @@ enum TranscriptTimingParser {
                 start: transcript.events[userIdx].timestamp,
                 end: acc.end,
                 duration: acc.duration,
+                timeToFirstToken: acc.ttft,
                 outputTokens: acc.output > 0 ? acc.output : nil,
                 evidence: .recorded
             )

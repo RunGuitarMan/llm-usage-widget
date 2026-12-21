@@ -30,11 +30,12 @@ enum NessyScenarios {
         cached: Int = 0,
         thoughts: Int = 0,
         total: Int? = nil,
-        subagent: String? = nil
+        subagent: String? = nil,
+        eventPrefix: String = "nessy-cli"
     ) -> String {
         let computedTotal = total ?? (input + output + thoughts)
         var uiEvent: [String: Any] = [
-            "event.name": "nessy-cli.api_response",
+            "event.name": "\(eventPrefix).api_response",
             "event.timestamp": timestamp,
             "response_id": responseID,
             "model": model,
@@ -197,6 +198,64 @@ enum NessyScenarios {
             let claudeSession = allCustom.sessions.first { $0.sourceID == "claude" }!
             try requireNessy(claudeSession.usage.cost == 2.0, "tgpt* custom tariff altered Claude session cost: \(claudeSession.usage.cost)")
         }
+
+        await check("Nessy: current nessy.api_response schema, session subfolders and usage_record/tmp exclusion") {
+            let root = temporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let nessyHome = root.appendingPathComponent(".nessy", isDirectory: true)
+            let projectDir = nessyHome.appendingPathComponent("projects/-Users-dev-CurrentNessy", isDirectory: true)
+            let chatsDir = projectDir.appendingPathComponent("chats", isDirectory: true)
+            let sid = "c7849b05-e933-4d34-a0d9-9e0e4b549b12"
+            let childDir = projectDir.appendingPathComponent(sid, isDirectory: true)
+            let usageDir = nessyHome.appendingPathComponent("usage", isDirectory: true)
+            let tmpDir = nessyHome.appendingPathComponent("tmp", isDirectory: true)
+            for dir in [chatsDir, childDir, usageDir, tmpDir] {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+
+            let mainLines = [
+                #"{"uuid":"u1","sessionId":"c7849b05-e933-4d34-a0d9-9e0e4b549b12","timestamp":"2026-12-21T14:26:30Z","type":"user","cwd":"/Users/dev/CurrentNessy","message":{"role":"user","parts":[{"text":"Inspect repo"}]}}"#,
+                #"{"uuid":"lc1","sessionId":"c7849b05-e933-4d34-a0d9-9e0e4b549b12","timestamp":"2026-12-21T14:26:31Z","type":"system","subtype":"ui_telemetry","systemPayload":{"uiEvent":{"event.name":"request_lifecycle","phase":"start"}}}"#,
+                #"{"uuid":"a1","parentUuid":"u1","sessionId":"c7849b05-e933-4d34-a0d9-9e0e4b549b12","timestamp":"2026-12-21T14:26:33Z","type":"assistant","cwd":"/Users/dev/CurrentNessy","model":"tgpt/qwen35-397b-a17b-fp8","message":{"role":"model","parts":[{"text":"Checking...","thought":true},{"text":"Done."}]},"usageMetadata":{"promptTokenCount":12000,"candidatesTokenCount":300,"thoughtsTokenCount":150,"totalTokenCount":12450,"cachedContentTokenCount":8000}}"#,
+                #"{"uuid":"s1","parentUuid":"a1","sessionId":"c7849b05-e933-4d34-a0d9-9e0e4b549b12","timestamp":"2026-12-21T14:26:33Z","type":"system","cwd":"/Users/dev/CurrentNessy","subtype":"ui_telemetry","systemPayload":{"uiEvent":{"event.name":"nessy.api_response","event.timestamp":"2026-12-21T14:26:33Z","response_id":"modern-r1","execution_id":"exec-1","model":"tgpt/qwen35-397b-a17b-fp8","status_code":200,"duration_ms":1800,"ttft_ms":420,"generation_ms":1380,"input_token_count":12000,"output_token_count":300,"cached_content_token_count":8000,"thoughts_token_count":150,"total_token_count":12450,"prompt_id":"c7849b05#0#0","auth_type":"dp-auth"}}}"#
+            ].joined(separator: "\n") + "\n"
+            try Data(mainLines.utf8).write(to: chatsDir.appendingPathComponent("\(sid).jsonl"))
+
+            // Child folder under projects/<project>/<sid>/ with one duplicate response_id and one distinct subagent response
+            let childLines = [
+                apiResponseLine(uuid: "s1-copy", sessionID: sid, timestamp: "2026-12-21T14:26:33Z", cwd: "/Users/dev/CurrentNessy", responseID: "modern-r1", model: "tgpt/qwen35-397b-a17b-fp8", input: 12_000, output: 300, cached: 8_000, thoughts: 150, eventPrefix: "nessy"),
+                apiResponseLine(uuid: "s2-sub", sessionID: sid, timestamp: "2026-12-21T14:26:35Z", cwd: "/Users/dev/CurrentNessy", responseID: "modern-r2", model: "tgpt/qwen36-35b-a3b-fp8", input: 4_000, output: 100, cached: 1_000, thoughts: 50, subagent: "researcher", eventPrefix: "nessy")
+            ].joined(separator: "\n") + "\n"
+            try Data(childLines.utf8).write(to: childDir.appendingPathComponent("subagent.jsonl"))
+
+            // Noise outside projects/ (`usage_record.jsonl`, `usage/*.jsonl`, `tmp/*.jsonl`) must be ignored!
+            let noise = apiResponseLine(uuid: "noise-1", sessionID: "ghost-noise", timestamp: "2026-12-21T14:27:00Z", responseID: "ghost-r", model: "tgpt/qwen35-397b-a17b-fp8", input: 99_999, output: 99_999, eventPrefix: "nessy") + "\n"
+            try Data(noise.utf8).write(to: nessyHome.appendingPathComponent("usage_record.jsonl"))
+            try Data(noise.utf8).write(to: usageDir.appendingPathComponent("u1.jsonl"))
+            try Data(noise.utf8).write(to: tmpDir.appendingPathComponent("t1.jsonl"))
+
+            let env = ["HOME": root.path, "NESSY_DATA_DIR": nessyHome.path]
+            let day = UsageDay(date: FastISO8601.parse("2026-12-21T18:00:00Z")!, timezone: "UTC")
+            let result = try await NessyUsageService.fetchSessions(day: day, environment: env, customPricing: .default, catalogPrices: [:])
+            try requireNessy(result.sessions.count == 1 && result.sessions[0].rawID == sid,
+                             "Expected 1 Nessy session, got \(result.sessions.map(\.id))")
+            // modern-r1 (12450) + modern-r2 (4150) = 16600 tokens, $0 complete cost
+            let sess = result.sessions[0]
+            try requireNessy(sess.usage.total == 16_600 && sess.usage.input == 7_000 && sess.usage.cacheRead == 9_000
+                             && sess.usage.output == 400 && sess.usage.additional == 200
+                             && sess.usage.cost == 0 && sess.usage.costIsIncomplete != true,
+                             "Modern nessy.api_response token math or deduplication failed: \(sess.usage)")
+
+            // TranscriptService must prefer chats/<sid>.jsonl as primary conversation over <sid>/subagent.jsonl!
+            let chat = try await TranscriptService(home: root, environment: env).load(session: sess)
+            try requireNessy(chat.files.first?.lastPathComponent == "\(sid).jsonl",
+                             "TranscriptService picked auxiliary file over chats/<sid>.jsonl: \(chat.files)")
+            try requireNessy(chat.requests.count == 1 && chat.requests[0].usage.total == 12_450,
+                             "Main chat transcript failed to parse nessy.api_response: \(chat.requests)")
+            let answer = chat.events.first { $0.kind == .assistant }
+            try requireNessy(answer?.timing?.duration == 1.8 && answer?.timing?.timeToFirstToken == 0.42,
+                             "Modern nessy.api_response duration_ms / ttft_ms timing lost: \(String(describing: answer?.timing))")
+        }
     }
 
     /// Real bundled/installed `ccusage` CLI end-to-end integration test with synthetic Claude + Nessy + tgpt logs.
@@ -248,7 +307,7 @@ enum NessyScenarios {
         let nessyLines = [
             #"{"uuid":"u1","sessionId":"02fd6142-32d6-4ced-a5fb-2e0e9ce6f39b","timestamp":"2026-09-29T12:05:00Z","type":"user","cwd":"/Users/dev/NessyLive","message":{"role":"user","parts":[{"text":"Analyze project"}]}}"#,
             #"{"uuid":"a1","parentUuid":"u1","sessionId":"02fd6142-32d6-4ced-a5fb-2e0e9ce6f39b","timestamp":"2026-09-29T12:05:03Z","type":"assistant","cwd":"/Users/dev/NessyLive","model":"tgpt/qwen35-397b-a17b-fp8","message":{"role":"model","parts":[{"text":"Thinking...","thought":true},{"text":"Report ready."}]},"usageMetadata":{"promptTokenCount":20000,"candidatesTokenCount":1000,"thoughtsTokenCount":500,"totalTokenCount":21500,"cachedContentTokenCount":5000}}"#,
-            apiResponseLine(uuid: "s1", parentUUID: "a1", sessionID: nessySessionID, timestamp: "2026-09-29T12:05:03Z", cwd: "/Users/dev/NessyLive", responseID: "live-r1", model: "tgpt/qwen35-397b-a17b-fp8", input: 20_000, output: 1_000, cached: 5_000, thoughts: 500),
+            apiResponseLine(uuid: "s1", parentUUID: "a1", sessionID: nessySessionID, timestamp: "2026-09-29T12:05:03Z", cwd: "/Users/dev/NessyLive", responseID: "live-r1", model: "tgpt/qwen35-397b-a17b-fp8", input: 20_000, output: 1_000, cached: 5_000, thoughts: 500, eventPrefix: "nessy"),
             apiResponseLine(uuid: "s2", parentUUID: "a1", sessionID: nessySessionID, timestamp: "2026-09-29T12:05:05Z", cwd: "/Users/dev/NessyLive", responseID: "live-r2", model: "tgpt/deepseek-v4-flash-0731", input: 10_000, output: 500, cached: 2_000, thoughts: 0, subagent: "managed-auto-memory-extractor")
         ].joined(separator: "\n") + "\n"
         try Data(nessyLines.utf8).write(to: nessyDir.appendingPathComponent("\(nessySessionID).jsonl"))

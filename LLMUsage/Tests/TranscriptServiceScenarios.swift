@@ -118,14 +118,16 @@ private struct ServiceEventFailure: Error, CustomStringConvertible { var descrip
                     ["type": "system", "subtype": "chat_compression", "timestamp": "2026-10-08T10:00:00Z",
                      "systemPayload": ["originalTokenCount": 140000, "newTokenCount": 24000]],
                     ["type": "system", "subtype": "ui_telemetry", "timestamp": "2026-10-08T10:00:02Z",
-                     "systemPayload": ["uiEvent": ["event.name": "nessy-cli.api_error", "model": "tgpt/qwen35-397b-a17b-fp8",
+                     "systemPayload": ["uiEvent": ["event.name": "nessy.api_error", "model": "tgpt/qwen35-397b-a17b-fp8",
                                                    "status_code": 503, "duration_ms": 4200, "error": "TGPT gateway timeout"]]],
                     ["type": "system", "subtype": "ui_telemetry", "timestamp": "2026-10-08T10:00:04Z",
-                     "systemPayload": ["uiEvent": ["event.name": "nessy-cli.api_response", "model": "tgpt/qwen36-35b-a3b-fp8",
+                     "systemPayload": ["uiEvent": ["event.name": "nessy.api_response", "model": "tgpt/qwen36-35b-a3b-fp8",
                                                    "status_code": 429, "duration_ms": 300, "error": "Rate limit exceeded"]]],
                     ["type": "system", "subtype": "ui_telemetry", "timestamp": "2026-10-08T10:00:06Z",
-                     "systemPayload": ["uiEvent": ["event.name": "nessy-cli.api_response", "model": "tgpt/qwen36-35b-a3b-fp8",
-                                                   "status_code": 200, "duration_ms": 900, "input_token_count": 100, "output_token_count": 20, "total_token_count": 120]]]
+                     "systemPayload": ["uiEvent": ["event.name": "nessy.api_response", "model": "tgpt/qwen36-35b-a3b-fp8",
+                                                   "status_code": 200, "duration_ms": 900, "input_token_count": 100, "output_token_count": 20, "total_token_count": 120]]],
+                    ["type": "system", "subtype": "ui_telemetry", "timestamp": "2026-10-08T10:00:07Z",
+                     "systemPayload": ["uiEvent": ["event.name": "request_lifecycle", "phase": "done"]]]
                 ]
                 records.forEach { decoder.append($0) }
                 let transcript = SessionTranscript(events: decoder.finish())
