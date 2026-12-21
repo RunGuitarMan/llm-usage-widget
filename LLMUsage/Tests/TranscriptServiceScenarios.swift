@@ -107,5 +107,43 @@ private struct ServiceEventFailure: Error, CustomStringConvertible { var descrip
                 try require(annotated.events[4].service?.facts.first?.contains(language == .russian ? "токенов" : "tokens") == true, "Metrics not localized")
             }
         }
+        await check("Service events: Nessy api_error, non-200 api_response and chat_compression") {
+            let saved = L10n.preference
+            defer { L10n.preference = saved }
+            for language in [InterfaceLanguage.russian, .english] {
+                L10n.preference = language
+                var decoder = TranscriptDecoder(source: "nessy")
+                decoder.origin = "nessy-fixture.jsonl"
+                let records: [[String: Any]] = [
+                    ["type": "system", "subtype": "chat_compression", "timestamp": "2026-10-08T10:00:00Z",
+                     "systemPayload": ["originalTokenCount": 140000, "newTokenCount": 24000]],
+                    ["type": "system", "subtype": "ui_telemetry", "timestamp": "2026-10-08T10:00:02Z",
+                     "systemPayload": ["uiEvent": ["event.name": "nessy-cli.api_error", "model": "tgpt/qwen35-397b-a17b-fp8",
+                                                   "status_code": 503, "duration_ms": 4200, "error": "TGPT gateway timeout"]]],
+                    ["type": "system", "subtype": "ui_telemetry", "timestamp": "2026-10-08T10:00:04Z",
+                     "systemPayload": ["uiEvent": ["event.name": "nessy-cli.api_response", "model": "tgpt/qwen36-35b-a3b-fp8",
+                                                   "status_code": 429, "duration_ms": 300, "error": "Rate limit exceeded"]]],
+                    ["type": "system", "subtype": "ui_telemetry", "timestamp": "2026-10-08T10:00:06Z",
+                     "systemPayload": ["uiEvent": ["event.name": "nessy-cli.api_response", "model": "tgpt/qwen36-35b-a3b-fp8",
+                                                   "status_code": 200, "duration_ms": 900, "input_token_count": 100, "output_token_count": 20, "total_token_count": 120]]]
+                ]
+                records.forEach { decoder.append($0) }
+                let transcript = SessionTranscript(events: decoder.finish())
+                let visible = try TranscriptSearchResult.evaluate(.init(transcript: transcript))
+                try require(visible.eventCount == 3 && visible.rows.allSatisfy { !$0.isContext },
+                            "Nessy service events should show compression + 2 errors while keeping HTTP 200 telemetry folded")
+                let errors = try TranscriptSearchResult.evaluate(.init(transcript: transcript, filter: .errors))
+                try require(errors.rows.flatMap(\.events).map { $0.service?.kind } == [.apiError, .apiError],
+                            "Nessy API errors missing from error filter")
+                try require(transcript.events[0].service?.tokensBefore == 140000
+                    && transcript.events[0].service?.tokensAfter == 24000,
+                    "Nessy chat_compression token metrics lost")
+                try require(transcript.events[1].text.contains("TGPT gateway timeout")
+                    && transcript.events[1].service?.duration == 4.2,
+                    "Nessy api_error message or duration lost")
+                let search = try TranscriptSearchResult.evaluate(.init(transcript: transcript, query: "Rate limit"))
+                try require(search.eventCount == 1, "Nessy non-200 api_response error not searchable")
+            }
+        }
     }
 }

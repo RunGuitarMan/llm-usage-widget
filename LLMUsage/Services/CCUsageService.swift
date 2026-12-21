@@ -347,10 +347,16 @@ struct CLIDiagnostics: Sendable {
 protocol CCUsageServing: Sendable {
     var engineID: String? { get }
     func fetch(day: UsageDay, customPath: String, mode: UsageUpdateMode) async throws -> UsageSnapshot
+    func fetch(day: UsageDay, customPath: String, mode: UsageUpdateMode, customPricing: CustomPricingPolicy) async throws -> UsageSnapshot
     func diagnose(customPath: String, forceDetect: Bool) async throws -> CLIDiagnostics
 }
 
-extension CCUsageServing { var engineID: String? { nil } }
+extension CCUsageServing {
+    var engineID: String? { nil }
+    func fetch(day: UsageDay, customPath: String, mode: UsageUpdateMode, customPricing: CustomPricingPolicy) async throws -> UsageSnapshot {
+        try await fetch(day: day, customPath: customPath, mode: mode)
+    }
+}
 
 struct CCUsageService: CCUsageServing {
     var runtime: CCUsageRuntime? = .shared
@@ -362,6 +368,11 @@ struct CCUsageService: CCUsageServing {
     // Test seam for isolated real-helper checks; production inherits its runtime environment.
     var environment: [String: String]?
     var telemetryStore: ClaudeTelemetryStore?
+    var includeNessy: Bool? = nil
+
+    private var shouldReadNessy: Bool {
+        includeNessy ?? (runtime != nil || environment != nil)
+    }
 
     private func executionEnvironment(for executable: URL) -> [String: String] {
         environment ?? (runtime == nil ? ProcessRunner.environment(for: executable) : CCUsageRuntime.environment())
@@ -376,23 +387,53 @@ struct CCUsageService: CCUsageServing {
                           "--timezone", day.timezone, "--mode", "calculate", "--order", "desc", "--no-offline"]
     }
     func fetch(day: UsageDay, customPath: String, mode: UsageUpdateMode = .claudeOnly) async throws -> UsageSnapshot {
+        try await fetch(day: day, customPath: customPath, mode: mode, customPricing: .default)
+    }
+
+    func fetch(day: UsageDay, customPath: String, mode: UsageUpdateMode = .claudeOnly,
+               customPricing: CustomPricingPolicy) async throws -> UsageSnapshot {
         if let runtime {
             return try await runtime.withExecutable { executable in
-                try await fetch(day: day, mode: mode, executable: executable)
+                try await fetch(day: day, mode: mode, customPricing: customPricing, executable: executable)
             }
         }
-        return try await fetch(day: day, mode: mode, executable: try await resolver.resolve(customPath: customPath))
+        return try await fetch(day: day, mode: mode, customPricing: customPricing,
+                               executable: try await resolver.resolve(customPath: customPath))
     }
-    private func fetch(day: UsageDay, mode: UsageUpdateMode, executable: URL) async throws -> UsageSnapshot {
+
+    private func fetch(day: UsageDay, mode: UsageUpdateMode, customPricing: CustomPricingPolicy, executable: URL) async throws -> UsageSnapshot {
         let prices = try await pricing.refresh()
         try Task.checkCancellation()
         let configurationDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("llmusage-pricing-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: configurationDirectory) }
         var pricingArguments: [String] = []
         let baseEnvironment = executionEnvironment(for: executable)
-        let contents = try CCUsagePricingConfiguration.contents(prices: prices, environment: baseEnvironment)
-        let pricingKey = try? pricingArchive.save(configuration: contents, environment: baseEnvironment, engineID: engineID)
-        if !prices.isEmpty {
+        let nessyTask: Task<(sessions: [UsageSession], discoveredModels: Set<String>), Error>? =
+            (mode == .allAgents && shouldReadNessy) ? Task {
+                try await NessyUsageService.fetchSessions(
+                    day: day,
+                    environment: baseEnvironment,
+                    customPricing: customPricing,
+                    catalogPrices: prices
+                )
+            } : nil
+        defer { nessyTask?.cancel() }
+        let nessyResult = try await nessyTask?.value
+        let candidateModels = nessyResult?.discoveredModels ?? []
+        let contents = try CCUsagePricingConfiguration.contents(
+            prices: prices,
+            customPricing: customPricing,
+            candidateModels: candidateModels,
+            environment: baseEnvironment
+        )
+        var pricingKey = try? pricingArchive.save(
+            configuration: contents,
+            customPricing: customPricing,
+            catalogPrices: prices,
+            environment: baseEnvironment,
+            engineID: engineID
+        )
+        if !prices.isEmpty || customPricing.hasExplicitOverrides {
             try FileManager.default.createDirectory(at: configurationDirectory, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
             let configuration = configurationDirectory.appendingPathComponent("ccusage.json")
@@ -413,7 +454,17 @@ struct CCUsageService: CCUsageServing {
         async let claude = fetchReport(.claude, day: day, executable: executable, extraArguments: extraArguments, environment: baseEnvironment)
         guard mode == .allAgents else {
             let focused = try await claude
-            var result = try await accounting.reconcile(focused, executable: executable, configuration: contents, pricingKey: pricingKey)
+            let expandedContents = try expandedConfigurationIfNeeded(
+                baseContents: contents,
+                sessions: focused.sessions,
+                knownCandidates: candidateModels,
+                prices: prices,
+                customPricing: customPricing,
+                environment: baseEnvironment,
+                pricingKey: &pricingKey
+            )
+            var result = try await accounting.reconcile(focused, executable: executable, configuration: expandedContents, pricingKey: pricingKey)
+            result = customPricing.applying(to: result)
             result.pricingKey = pricingKey
             return result
         }
@@ -436,13 +487,63 @@ struct CCUsageService: CCUsageServing {
 
         async let unified = fetchReport(.unified, day: day, executable: executable, extraArguments: extraArguments, environment: isolatedUnifiedEnvironment)
         let (rawFocused, combined) = try await (claude, unified)
-        let focused = try await accounting.reconcile(rawFocused, executable: executable, configuration: contents, pricingKey: pricingKey)
+        let expandedContents = try expandedConfigurationIfNeeded(
+            baseContents: contents,
+            sessions: rawFocused.sessions + combined.sessions,
+            knownCandidates: candidateModels,
+            prices: prices,
+            customPricing: customPricing,
+            environment: baseEnvironment,
+            pricingKey: &pricingKey
+        )
+        let focused = customPricing.applying(
+            to: try await accounting.reconcile(rawFocused, executable: executable, configuration: expandedContents, pricingKey: pricingKey)
+        )
+        let adjustedCombined = customPricing.applying(to: combined)
         // ccusage 20.0.24/26 filters whole Claude sessions by lastActivity in the
         // unified report. The focused command filters entries before summing.
         // Always replace Claude, including when its focused report is empty.
-        let sessions = combined.sessions.filter { $0.sourceID != "claude" } + focused.sessions
+        let nessySessions = nessyResult?.sessions ?? []
+        let sessions = adjustedCombined.sessions.filter { $0.sourceID != "claude" && $0.sourceID != "nessy" }
+            + focused.sessions
+            + nessySessions
         guard sessions.count <= 100_000 else { throw UsageError.outputTooLarge }
         return .init(generatedAt: Date(), day: day, sessions: sessions, pricingKey: pricingKey)
+    }
+
+    private func expandedConfigurationIfNeeded(
+        baseContents: Data,
+        sessions: [UsageSession],
+        knownCandidates: Set<String>,
+        prices: ClaudePricingOverrides,
+        customPricing: CustomPricingPolicy,
+        environment: [String: String],
+        pricingKey: inout String?
+    ) throws -> Data {
+        var discovered = Set<String>()
+        for session in sessions {
+            for model in session.models + session.modelBreakdowns.map(\.id) where !model.isEmpty {
+                if customPricing.tariff(for: model) != nil && !knownCandidates.contains(model) {
+                    discovered.insert(model)
+                }
+            }
+        }
+        guard !discovered.isEmpty else { return baseContents }
+        let allCandidates = knownCandidates.union(discovered)
+        let updated = try CCUsagePricingConfiguration.contents(
+            prices: prices,
+            customPricing: customPricing,
+            candidateModels: allCandidates,
+            environment: environment
+        )
+        pricingKey = try? pricingArchive.save(
+            configuration: updated,
+            customPricing: customPricing,
+            catalogPrices: prices,
+            environment: environment,
+            engineID: engineID
+        )
+        return updated
     }
     private func fetchReport(_ report: CCUsageDecoder.Report, day: UsageDay, executable: URL, extraArguments: [String], environment: [String: String]) async throws -> UsageSnapshot {
         let result = try await runner.run(executable: executable, arguments: Self.arguments(for: day, report: report) + extraArguments, environment: environment)

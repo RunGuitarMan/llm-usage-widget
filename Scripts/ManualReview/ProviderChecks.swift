@@ -38,6 +38,7 @@ struct ReviewProviderProbe: NSViewRepresentable {
                 let mixed: [ModelProvider] = [.anthropic, .tbank, .custom]
                 for (model, expected) in [("openrouter/z-ai/glm-5", [ModelProvider.zai]),
                                           ("tgpt/super-mega-llm-999b", [.tbank]),
+                                          ("tgpt/qwen35-397b-a17b-fp8", [.tbank]),
                                           ("claude-sonnet-4.6", [.anthropic]),
                                           ("unknown-model", mixed), ("custom-model", [.custom])] {
                     try await ReviewCheck.wait("Wrong production Models logos for \(model)") {
@@ -54,9 +55,13 @@ struct ReviewProviderProbe: NSViewRepresentable {
                 try await ReviewCheck.wait("Session row lost T-Bank attribution") {
                     probes(in: window).contains { $0.models == ["tgpt/super-mega-llm-999b"] && $0.providers == [.tbank] }
                 }
+                store.sessionList.query = "tgpt/qwen35-397b-a17b-fp8"
+                try await ReviewCheck.wait("Nessy session row lost T-Bank attribution") {
+                    probes(in: window).contains { $0.models == ["tgpt/qwen35-397b-a17b-fp8"] && $0.providers == [.tbank] }
+                }
 
                 try await ReviewCheck.select("provider-inspector", in: review)
-                for (id, expected) in [("tgpt", [ModelProvider.tbank]), ("glm", [.zai]), ("mixed", mixed),
+                for (id, expected) in [("tgpt", [ModelProvider.tbank]), ("nessy", [.tbank]), ("glm", [.zai]), ("mixed", mixed),
                                        ("unknown", [.custom]), ("empty", [.custom]), ("breakdown", [.zai, .tbank])] {
                     store.selectedSessionID = "provider-" + id
                     try await ReviewCheck.resize(window, width: 1160)

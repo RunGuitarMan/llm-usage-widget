@@ -257,7 +257,7 @@ enum UsageHealth {
         }
         if let history {
             for total in history.days where total.usage.costIsIncomplete == true && total.day != snapshot?.day
-                && (context == nil || total.engineID == context?.engineID) {
+                && (context == nil || (total.engineID == context?.engineID && total.customPricingFingerprint == context?.customPricingFingerprint)) {
                 result.append(.init(reference: .init(kind: .cost, day: total.day), lastSuccess: total.capturedAt,
                                     attemptedAt: total.capturedAt,
                                     models: total.usageComponents?.filter { $0.reportedUsage.costIsIncomplete == true }.flatMap(\.models) ?? [],

@@ -200,7 +200,10 @@ actor ClaudePricingCache: ClaudePricingProviding {
 
 enum CCUsagePricingConfiguration {
     /// Match ccusage 20's first-valid-config discovery without changing the user's file.
-    static func contents(prices: ClaudePricingOverrides, environment: [String: String],
+    static func contents(prices: ClaudePricingOverrides,
+                         customPricing: CustomPricingPolicy = .default,
+                         candidateModels: Set<String> = [],
+                         environment: [String: String],
                          workingDirectory: URL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)) throws -> Data {
         let home = URL(fileURLWithPath: environment["HOME"] ?? FileManager.default.homeDirectoryForCurrentUser.path)
         let directories: [URL]
@@ -221,6 +224,16 @@ enum CCUsagePricingConfiguration {
         for (model, value) in defaults["pricingOverrides"] as? [String: Any] ?? [:] {
             guard let rates = value as? [String: Any] else { continue }
             overrides[model] = (overrides[model] ?? [:]).merging(rates) { _, user in user }
+        }
+        // Apply custom pricing tariffs (built-in tgpt defaults only if user's ccusage.json did not
+        // explicitly price that exact key; user-modified custom tariffs always take top precedence).
+        let existingUserModels = Set((defaults["pricingOverrides"] as? [String: Any] ?? [:]).keys)
+        for (model, rates) in customPricing.overridesMap(for: candidateModels) {
+            let tariff = customPricing.tariff(for: model)
+            if existingUserModels.contains(model) && tariff?.isUserModified != true {
+                continue
+            }
+            overrides[model] = (overrides[model] ?? [:]).merging(rates) { _, custom in custom }
         }
         defaults["pricingOverrides"] = overrides
         root["defaults"] = defaults

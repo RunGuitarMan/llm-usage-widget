@@ -360,6 +360,7 @@ struct PortableChecks {
         await WidgetStabilityScenarios.run(check: check)
         await RegressionScenarios.run(check: check)
         await PricingScenarios.run(check: check)
+        await NessyScenarios.run(check: check)
         await RuntimeScenarios.run(check: check)
         await LocalizationChecks.run(check: check)
         await check("Locale: preference publishes during failed refresh and preserves history") {
@@ -402,7 +403,7 @@ struct PortableChecks {
             try expect(restarted.interfaceLanguage == .russian, "Language preference not persisted")
         }
         if ProcessInfo.processInfo.arguments.contains("--chat-cli") {
-            await check("Chat usage: real CLI prices isolated Claude, Codex and Gemini requests offline") {
+            await check("Chat usage: real CLI prices isolated Claude, Codex, Gemini and Nessy requests offline") {
                 try await TranscriptUsageScenarios.liveCheck()
             }
         }
@@ -417,16 +418,22 @@ struct PortableChecks {
             await check("Bundled ccusage: response boundaries agree across daily reports, all agents and chat") {
                 try await ClaudeResponseScenarios.liveCheck(executablePath: helper)
             }
-            await check("Bundled ccusage: isolated Claude, Codex and Gemini transcript pricing") {
+            await check("Bundled ccusage: isolated Claude, Codex, Gemini and Nessy transcript pricing") {
                 try await TranscriptUsageScenarios.liveCheck(executablePath: helper)
             }
             await check("Bundled ccusage: cached rates survive restart and price new offline usage") {
                 try await PricingScenarios.liveCheck(executablePath: helper)
             }
+            await check("Bundled ccusage: Nessy sessions, default $0 tgpt tariffs and custom overrides alongside Claude") {
+                try await NessyScenarios.liveCheck(executablePath: helper)
+            }
         }
         if ProcessInfo.processInfo.arguments.contains("--live-cli") {
             await check("Installed ccusage: cached tariffs price new offline usage after restart") {
                 try await PricingScenarios.liveCheck()
+            }
+            await check("Installed ccusage: Nessy sessions, default $0 tgpt tariffs and custom overrides alongside Claude") {
+                try await NessyScenarios.liveCheck()
             }
             await check("Installed ccusage: resolver, version, real query with online pricing enabled") {
                 let service = CCUsageService(runtime: nil, pricing: ClaudePricingCache(directory: root.appendingPathComponent("build/PricingLiveChecks")))

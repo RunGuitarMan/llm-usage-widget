@@ -143,13 +143,16 @@ struct AppRootView: View {
         DashboardView(store: store, dashboardWindow: appDelegate.dashboard)
             .modifier(ClaudeTelemetryPresentation(store: store, maintenancePresented: rootSheet.wrappedValue != nil))
             .sheet(item: rootSheet) { sheet in
-                switch sheet {
-                case .problem(let reference): UsageProblemsView(store: store, requested: reference)
-                case .maintenance: AppMaintenanceSetup(updates: updates)
+                Group {
+                    switch sheet {
+                    case .problem(let reference): UsageProblemsView(store: store, requested: reference)
+                    case .maintenance: AppMaintenanceSetup(updates: updates)
+                    }
                 }
+                .id(store.interfaceLanguage)
             }
+            .environment(\.usageLanguage, store.interfaceLanguage)
             .environment(\.locale, store.interfaceLanguage.locale)
-            .id(store.interfaceLanguage)
             .background { DashboardWindowConnection(coordinator: appDelegate.dashboard) }
             .task {
                 appDelegate.activation.install { [store, openWindow] route in

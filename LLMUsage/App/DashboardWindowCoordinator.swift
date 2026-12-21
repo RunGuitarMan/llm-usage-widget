@@ -82,6 +82,17 @@ extension Notification.Name {
         }
     }
 
+    static func isInspectorCollapsed(in window: NSWindow) -> Bool {
+        guard let content = window.contentView else { return true }
+        func splitViews(_ view: NSView) -> [NSSplitView] {
+            ((view as? NSSplitView).map { [$0] } ?? []) + view.subviews.flatMap(splitViews)
+        }
+        let splits = splitViews(content)
+        guard let split = splits.last, let trailing = split.arrangedSubviews.last else { return true }
+        if splits.count == 1 && split.arrangedSubviews.count <= 2 { return true }
+        return split.arrangedSubviews.count == 1 || split.isSubviewCollapsed(trailing)
+    }
+
     func prepareForInspector() async {
         guard !Task.isCancelled, let window else { return }
         if let content = window.contentView, content.bounds.width < Self.inspectorMinimumWidth,
@@ -94,6 +105,16 @@ extension Notification.Name {
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
         }
+    }
+
+    func finishClosingInspector() async {
+        guard let window else { return }
+        window.contentView?.layoutSubtreeIfNeeded()
+        for _ in 0..<25 {
+            if Self.isInspectorCollapsed(in: window) { break }
+            try? await Task.sleep(for: .milliseconds(16))
+        }
+        window.contentView?.layoutSubtreeIfNeeded()
     }
 }
 

@@ -280,5 +280,51 @@ private struct TimingFailure: Error, CustomStringConvertible { var description: 
             L10n.preference = .russian
             try require(TranscriptTimingFormat.rate(12.5) == "12,5 токенов/с" && TranscriptTimingFormat.duration(1.5) == "1,5 с", "Russian throughput")
         }
+        await check("Timing: Nessy recorded api_response and tool_call durations and tool failure outcomes") {
+            let value = try decode("nessy", [
+                ["uuid": "u1", "timestamp": "2026-10-08T10:00:00Z", "type": "user",
+                 "message": ["role": "user", "parts": [["text": "Run build"]]]],
+                ["uuid": "a1", "parentUuid": "u1", "timestamp": "2026-10-08T10:00:02Z", "type": "assistant",
+                 "model": "tgpt/qwen35-397b-a17b-fp8",
+                 "message": ["role": "model", "parts": [
+                    ["text": "Running command", "thought": true],
+                    ["functionCall": ["id": "c1", "name": "run_shell_command", "args": ["command": "make test"]]]
+                 ]]],
+                ["uuid": "s1", "parentUuid": "a1", "timestamp": "2026-10-08T10:00:02Z", "type": "system",
+                 "subtype": "ui_telemetry", "systemPayload": ["uiEvent": [
+                    "event.name": "nessy-cli.api_response", "event.timestamp": "2026-10-08T10:00:02Z",
+                    "response_id": "nt-1", "model": "tgpt/qwen35-397b-a17b-fp8", "status_code": 200,
+                    "duration_ms": 1500, "input_token_count": 1000, "output_token_count": 40, "thoughts_token_count": 60, "total_token_count": 1100
+                 ]]],
+                ["uuid": "tc1", "parentUuid": "a1", "timestamp": "2026-10-08T10:00:03Z", "type": "system",
+                 "subtype": "ui_telemetry", "systemPayload": ["uiEvent": [
+                    "event.name": "nessy-cli.tool_call", "event.timestamp": "2026-10-08T10:00:03Z",
+                    "function_name": "run_shell_command", "duration_ms": 350, "success": false, "status": "error"
+                 ]]],
+                ["uuid": "tr1", "parentUuid": "a1", "timestamp": "2026-10-08T10:00:03Z", "type": "tool_result",
+                 "message": ["role": "user", "parts": [["functionResponse": ["id": "c1", "name": "run_shell_command", "response": ["output": "exit 1"]]]]]],
+                ["uuid": "a2", "parentUuid": "tr1", "timestamp": "2026-10-08T10:00:06Z", "type": "assistant",
+                 "model": "tgpt/qwen35-397b-a17b-fp8",
+                 "message": ["role": "model", "parts": [["text": "Build failed with exit 1."]]]],
+                ["uuid": "s2", "parentUuid": "a2", "timestamp": "2026-10-08T10:00:06Z", "type": "system",
+                 "subtype": "ui_telemetry", "systemPayload": ["uiEvent": [
+                    "event.name": "nessy-cli.api_response", "event.timestamp": "2026-10-08T10:00:06Z",
+                    "response_id": "nt-2", "model": "tgpt/qwen35-397b-a17b-fp8", "status_code": 200,
+                    "duration_ms": 2500, "input_token_count": 1200, "output_token_count": 100, "thoughts_token_count": 0, "total_token_count": 1300
+                 ]]]
+            ])
+            let tool = value.events.first { $0.kind == .tool }!
+            try require(tool.timing?.duration == 0.35 && tool.timing?.evidence == .recorded && tool.isError,
+                        "Nessy tool_call duration or error flag lost: \(String(describing: tool.timing)), isError=\(tool.isError)")
+            let reply = value.events.last { $0.kind == .assistant }!
+            try require(reply.timing?.duration == 2.5 && reply.timing?.outputTokens == 100 && reply.timing?.evidence == .recorded,
+                        "Nessy api_response message timing lost: \(String(describing: reply.timing))")
+            let user = value.events.first { $0.kind == .user }!
+            try require(user.timing?.duration == 4.0 && user.timing?.outputTokens == 200 && user.timing?.tokensPerSecond == 50,
+                        "Nessy user turn accumulated processing timing wrong: \(String(describing: user.timing))")
+            let errors = try TranscriptSearchResult.evaluate(.init(transcript: value, filter: .errors))
+            try require(errors.eventCount == 1 && errors.analysis?.reported.total == 2400,
+                        "Nessy failed tool not searchable under errors filter or altered billing")
+        }
     }
 }

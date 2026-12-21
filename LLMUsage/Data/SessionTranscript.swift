@@ -705,6 +705,44 @@ struct TranscriptDecoder {
             events.append(event)
             return
         }
+        if source == "nessy" {
+            if let decoded = TranscriptServiceEvent.decodeNessy(record) {
+                var event = make(.context, text: decoded.text, raw: raw, timestamp: timestamp)
+                event.service = decoded.service
+                event.title = decoded.service.title
+                event.isError = decoded.isError
+                events.append(event)
+                return
+            }
+            if type == "system" {
+                addContext(L10n.text("Служебное событие"), raw: raw, timestamp: timestamp)
+                return
+            }
+            if type == "tool_result" {
+                let message = TranscriptJSON.object(record["message"])
+                let parts = message["parts"] as? [[String: Any]] ?? []
+                if parts.isEmpty {
+                    addContext(L10n.text("Служебное событие"), raw: raw, timestamp: timestamp)
+                } else {
+                    for part in parts {
+                        let response = TranscriptJSON.object(part["functionResponse"])
+                        let responseBody = response["response"] ?? part["content"]
+                        let bodyObj = TranscriptJSON.object(responseBody)
+                        let failed = part["is_error"] as? Bool == true
+                            || response["isError"] as? Bool == true
+                            || (bodyObj["error"] as? String)?.isEmpty == false
+                        result(
+                            callID: response["id"] as? String ?? part["tool_use_id"] as? String,
+                            value: bodyObj["output"] ?? bodyObj["error"] ?? responseBody,
+                            failed: failed,
+                            raw: raw,
+                            timestamp: timestamp
+                        )
+                    }
+                }
+                return
+            }
+        }
         if record["role"] != nil { decodeMessage(record, outer: record, raw: raw, timestamp: timestamp); return }
         if source == "codex" {
             let payload = TranscriptJSON.object(record["payload"])
@@ -1033,6 +1071,12 @@ struct TranscriptDecoder {
         return number.doubleValue / 1000.0
     }
 
+    private static func isThinkingBlock(_ block: [String: Any]) -> Bool {
+        let blockType = block["type"] as? String ?? ""
+        if ["thinking", "reasoning", "redacted_thinking"].contains(blockType) { return true }
+        return block["thought"] as? Bool == true && block["text"] is String
+    }
+
     private static func extractInlineThinking(
         blocks: [[String: Any]],
         message: [String: Any],
@@ -1042,8 +1086,8 @@ struct TranscriptDecoder {
         var encrypted = false
         var sawBlock = false
         for block in blocks {
+            guard isThinkingBlock(block) else { continue }
             let blockType = block["type"] as? String ?? ""
-            guard ["thinking", "reasoning", "redacted_thinking"].contains(blockType) else { continue }
             sawBlock = true
             if blockType == "redacted_thinking" {
                 encrypted = true
@@ -1096,6 +1140,7 @@ struct TranscriptDecoder {
         }
 
         let usage = TranscriptJSON.object(message["usage"])
+        let usageMetadata = TranscriptJSON.object(outer["usageMetadata"] ?? message["usageMetadata"])
         let outDetails = TranscriptJSON.object(usage["output_tokens_details"])
         let compDetails = TranscriptJSON.object(usage["completion_tokens_details"])
         let outerTokens = TranscriptJSON.object(outer["tokens"])
@@ -1104,6 +1149,7 @@ struct TranscriptDecoder {
             compDetails["reasoning_tokens"],
             usage["thinking_tokens"],
             usage["reasoning_tokens"],
+            usageMetadata["thoughtsTokenCount"],
             outerTokens["thoughts"],
             outerTokens["reasoning"],
             outerTokens["thoughts_tokens"],
@@ -1113,6 +1159,7 @@ struct TranscriptDecoder {
         let outputTokenCandidates: [Any?] = [
             usage["output_tokens"],
             usage["completion_tokens"],
+            usageMetadata["candidatesTokenCount"],
             outerTokens["output"],
             outerTokens["candidates"]
         ]
@@ -1193,7 +1240,7 @@ struct TranscriptDecoder {
         var pending: [[String: Any]] = []
         for block in blocks {
             let blockType = block["type"] as? String ?? "text"
-            if ["thinking", "reasoning", "redacted_thinking"].contains(blockType) {
+            if Self.isThinkingBlock(block) {
                 continue
             } else if ["tool_use", "tool_call", "toolCall", "tool_result", "tool"].contains(blockType)
                 || block["functionCall"] != nil || block["functionResponse"] != nil {

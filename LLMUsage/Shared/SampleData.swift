@@ -29,6 +29,19 @@ enum SampleData {
                                    usage: .init(input: 120_000, output: 7_800, cacheRead: 450_000, cost: 0.91, additional: 3_200),
                                    lastActivity: now.addingTimeInterval(-900), agent: "gemini",
                                    originalID: "b804bac7-1234-5678-9abc-0123456789ab"))
+        data.sessions.append(.init(
+            id: UsageSource.sessionID(agent: "nessy", rawID: "02fd6142-32d6-4ced-a5fb-2e0e9ce6f39b"),
+            models: ["tgpt/deepseek-v4-flash-0731", "tgpt/qwen36-35b-a3b-fp8"],
+            usage: .init(input: 68_400, output: 14_200, cacheRead: 192_000, cost: 0, additional: 4_600, costIsIncomplete: false),
+            lastActivity: now.addingTimeInterval(-240),
+            projectPath: "/Users/dev/Projects/nessy-service",
+            modelBreakdowns: [
+                .init(id: "tgpt/deepseek-v4-flash-0731", usage: .init(input: 18_400, output: 3_200, cacheRead: 42_000, cost: 0, additional: 1_600, costIsIncomplete: false)),
+                .init(id: "tgpt/qwen36-35b-a3b-fp8", usage: .init(input: 50_000, output: 11_000, cacheRead: 150_000, cost: 0, additional: 3_000, costIsIncomplete: false))
+            ],
+            agent: "nessy",
+            originalID: "02fd6142-32d6-4ced-a5fb-2e0e9ce6f39b"
+        ))
         return data
     }
 
