@@ -30,6 +30,7 @@ struct TranscriptSource: Sendable {
         "antigravity": .init(variable: "ANTIGRAVITY_DATA_DIR", paths: [".gemini/antigravity", ".gemini/antigravity-cli", ".gemini/antigravity-ide", ".gemini/antigravity-backup", ".config/antigravity"]),
         "kimi": .init(variable: "KIMI_DATA_DIR", paths: [".kimi", ".kimi-code"]),
         "qwen": .init(variable: "QWEN_DATA_DIR", paths: [".qwen"]),
+        "nessy": .init(variable: "NESSY_DATA_DIR", paths: [".nessy"]),
         "openclaw": .init(variable: "OPENCLAW_DIR", paths: [".openclaw", ".clawdbot", ".moltbot", ".moldbot"]),
         "grok": .init(variable: "GROK_HOME", paths: [".grok"]),
         "zcode": .init(variable: "ZCODE_HOME", paths: [".zcode"])
@@ -67,6 +68,10 @@ struct TranscriptService: Sendable {
             return value.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
         }
+        if source == "nessy", let fallback = environment["NESSY_HOME"], !fallback.isEmpty {
+            return fallback.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
+        }
         if ["opencode", "amp", "kilo"].contains(source), let xdg = environment["XDG_DATA_HOME"], !xdg.isEmpty {
             return [URL(fileURLWithPath: xdg).appendingPathComponent(source)]
         }
@@ -86,13 +91,16 @@ struct TranscriptService: Sendable {
         var discoveryIncomplete = false
         var databaseFailure: String?
         let fm = FileManager.default
-        let skipped = Set(["node_modules", ".git", "plugins", "skills", "cache", "debug", "file-history", "backups", "memories", "memory", "scratch", "browser_sandbox"])
+        let skipped = Set(["node_modules", ".git", "plugins", "skills", "cache", "debug", "file-history", "backups", "memories", "memory", "scratch", "browser_sandbox", "history"])
         let antigravitySkipped = Set(["steps", "tasks", "chunks", "media", ".user_uploaded"])
         for root in roots where fm.fileExists(atPath: root.path) {
             let scanRoots: [URL]
             switch session.sourceID {
             case "codex": scanRoots = [root.appendingPathComponent("sessions"), root.appendingPathComponent("archived_sessions")]
             case "claude": scanRoots = [root.appendingPathComponent("projects")]
+            case "nessy":
+                let projects = root.appendingPathComponent("projects")
+                scanRoots = fm.fileExists(atPath: projects.path) ? [projects] : [root]
             case "gemini": scanRoots = [root]
             case "amp": scanRoots = [root.appendingPathComponent("threads")]
             case "copilot": scanRoots = [root.appendingPathComponent("session-state")]
@@ -119,6 +127,7 @@ struct TranscriptService: Sendable {
                     }
                     guard ["json", "jsonl", "ndjson"].contains(url.pathExtension),
                           !url.lastPathComponent.hasSuffix(".settings.json"),
+                          !url.lastPathComponent.hasSuffix(".runtime.json"),
                           !["settings.json", "config.json", "auth.json", "history.jsonl", "sessions-index.json"].contains(url.lastPathComponent) else { continue }
                     if Self.matches(url: url, sessionID: session.rawID) { matched.append(url) }
                     else { unmatched.append(url) }

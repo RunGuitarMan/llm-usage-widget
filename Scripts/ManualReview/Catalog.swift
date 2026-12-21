@@ -31,6 +31,7 @@ enum ReviewFixture: String, CaseIterable {
         if self == .providers {
             let rows: [(String, [String], String)] = [
                 ("tgpt", ["tgpt/super-mega-llm-999b"], "claude"),
+                ("nessy", ["tgpt/qwen35-397b-a17b-fp8"], "nessy"),
                 ("glm", ["openrouter/z-ai/glm-5"], "claude"),
                 ("mixed", ["claude-sonnet-4.6", "tgpt/gpt-6", "unknown-model"], "codex"),
                 ("anthropic", ["claude-sonnet-4.6"], "claude"),
@@ -134,6 +135,7 @@ struct ReviewScenario: Identifiable {
         dashboard("session-links", "Переходы к сессиям", "Проверь поиск, фильтры, раскрытие списка и повторный переход к выбранной сессии.", fixture: .navigation, option: "expanded")
         dashboard("search-empty", "Поиск · ничего не найдено", "Очисти запрос и проверь возвращение строк. Переключи фильтр модели.", option: "no-results")
         dashboard("source", "Один источник", "Выбран Codex. Переключи источники слева и верни «Все источники».", option: "source")
+        dashboard("source-nessy", "Один источник · Nessy ($0)", "Выбран Nessy. Проверь бесплатные модели tgpt/* ($0.00), логотип Т-Банка и отсутствие плашки частичного расчёта.", option: "source-nessy")
         dashboard("yesterday", "Вчера", "Проверь подпись дня и выбор периода. Выбери «Сегодня» и «Другая дата».", option: "yesterday")
         dashboard("calendar", "Календарь и другая дата", "Листай дни стрелками в капсуле даты, в том числе быстрыми кликами: дата и бюджет должны совпадать, кнопки — оставаться на месте. Дойди до сегодня: правая стрелка отключается. Нажми дату, проверь месяцы, выбор дня, «Сегодня» и Escape. При открытом календаре стрелка дня закрывает его и сразу переключает отчёт.", fixture: .dailyCosts, option: "calendar")
         dashboard("budget", "Бюджет · превышение", "Проверь индикатор бюджета. В настройках можно изменить лимит и вернуться сюда.", option: "budget")
@@ -150,11 +152,13 @@ struct ReviewScenario: Identifiable {
         dashboard("settings-cli", "Настройки · ccusage не найден", "Проверь текст ошибки и технические подробности. «Найти автоматически» и «Проверить» используют тестовый сервис; выбор файла открывает системный диалог.", tab: .settings, fixture: .missing)
         dashboard("settings-storage", "Настройки · ошибка хранилища", "Раскрой диагностику и технические подробности. Проверь текст ошибки.", tab: .settings, fixture: .storage)
         dashboard("settings-budget", "Настройки · валидация бюджета", "Введи 0, отрицательное число или текст и нажми «Применить». Затем введи корректную сумму.", tab: .settings, option: "budget")
+        dashboard("settings-pricing", "Настройки · тарифы и модели TGPT", "Проверь подвкладку «Тарифы»: предзаполненное правило tgpt* ($0), список моделей Nessy/tgpt, изменение и сброс индивидуального тарифа.", tab: .settings, option: "pricing")
         for mode in ["onboarding", "off", "ready", "receiving", "waiting", "error", "preview", "conflict", "export"] {
             dashboard("telemetry-" + mode, "Телеметрия Claude · " + mode, "Проверь статус, consent, preview и экспорт. Только временные settings.json, синтетические события и изолированное хранилище.", tab: .settings, option: "telemetry-" + mode)
         }
         let chats: [(String, String, String)] = [
             ("telemetry", "Чат · телеметрия Claude", "Раскрой Телеметрию: сопоставленные запросы, служебный вызов, ошибка, время API и экспорт выбранной сессии."),
+            ("nessy", "Чат · сессия Nessy и субагенты", "Проверь сессию Nessy: размышления, вызов инструмента, субагент, ошибка API и тарифы tgpt ($0)."),
             ("service-events", "Чат · важные служебные события", "Проверь сжатие контекста, повтор API и блокировку хука. Раскрой инструкции и диагностику, открой полный текст и JSON. Проверь поиск и узкое окно в RU/EN и обеих темах."),
             ("service-errors", "Чат · ошибки API и хуков", "Ошибки API и блокировка хука должны быть видны без включения служебных событий. Вернись ко всем событиям через фильтр."),
             ("normal", "Чат и всплывающие подробности", "Нажимай стоимость и время сообщений. Раскрывай инструменты, исходные записи и полный текст. Проверь копирование и экспорт тестовой истории."),

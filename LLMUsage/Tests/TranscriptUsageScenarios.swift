@@ -39,6 +39,13 @@ private struct TranscriptUsageFailure: Error, CustomStringConvertible { var desc
     static let gemini = #"""
     {"type":"gemini","id":"g","timestamp":"2026-10-01T12:00:00Z","model":"gemini-chat-fixture","content":"Answer","tokens":{"input":1000,"cached":400,"output":100,"thoughts":50,"total":1150},"toolCalls":[{"id":"s","name":"Skill","args":{"skill":"review"},"result":"done"}]}
     """#
+    static let nessy = #"""
+    {"uuid":"a1","parentUuid":"u1","timestamp":"2026-10-01T12:00:00Z","type":"assistant","model":"tgpt/qwen36-35b-a3b-fp8","message":{"role":"model","parts":[{"text":"Checking service","thought":true},{"text":"Answer"},{"functionCall":{"id":"c1","name":"run_shell_command","args":{"command":"nessy status"}}}]},"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":100,"thoughtsTokenCount":50,"totalTokenCount":1150,"cachedContentTokenCount":400}}
+    {"uuid":"s1","parentUuid":"a1","timestamp":"2026-10-01T12:00:01Z","type":"system","subtype":"ui_telemetry","systemPayload":{"uiEvent":{"event.name":"nessy-cli.api_response","event.timestamp":"2026-10-01T12:00:01Z","response_id":"nessy-r1","model":"tgpt/qwen36-35b-a3b-fp8","status_code":200,"duration_ms":1200,"input_token_count":1000,"cached_content_token_count":400,"output_token_count":100,"thoughts_token_count":50,"total_token_count":1150}}}
+    {"uuid":"s1-dup","parentUuid":"a1","timestamp":"2026-10-01T12:00:01Z","type":"system","subtype":"ui_telemetry","systemPayload":{"uiEvent":{"event.name":"nessy-cli.api_response","event.timestamp":"2026-10-01T12:00:01Z","response_id":"nessy-r1","model":"tgpt/qwen36-35b-a3b-fp8","status_code":200,"duration_ms":1200,"input_token_count":1000,"cached_content_token_count":400,"output_token_count":100,"thoughts_token_count":50,"total_token_count":1150}}}
+    {"uuid":"s-err","parentUuid":"a1","timestamp":"2026-10-01T12:00:02Z","type":"system","subtype":"ui_telemetry","systemPayload":{"uiEvent":{"event.name":"nessy-cli.api_response","event.timestamp":"2026-10-01T12:00:02Z","response_id":"nessy-r-429","model":"tgpt/qwen36-35b-a3b-fp8","status_code":429,"duration_ms":300,"input_token_count":9000,"cached_content_token_count":0,"output_token_count":0,"thoughts_token_count":0,"total_token_count":9000}}}
+    {"uuid":"tr1","parentUuid":"a1","timestamp":"2026-10-01T12:00:02Z","type":"tool_result","message":{"role":"user","parts":[{"functionResponse":{"id":"c1","name":"run_shell_command","response":{"output":"ok"}}}]}}
+    """#
 
     static func run(check: (String, () async throws -> Void) async -> Void) async {
         await check("User usage: Claude tools and streams share one prompt without duplicate charges") {
@@ -231,6 +238,26 @@ private struct TranscriptUsageFailure: Error, CustomStringConvertible { var desc
             try require(summary.tools.first?.id == "Skill: review", "Explicit skill identity lost")
             let exclusive = try decode("gemini", gemini.replacingOccurrences(of: "1150", with: "1550"))
             try require(exclusive.requests[0].usage.input == 1000 && exclusive.requests[0].usage.total == 1550, "Exclusive cache input changed")
+        }
+        await check("Chat usage: Nessy bills status-200 ui_telemetry once without duplicating assistant usageMetadata") {
+            let value = try decode("nessy", #"{"uuid":"u1","timestamp":"2026-10-01T11:59:59Z","type":"user","message":{"role":"user","parts":[{"text":"Check status"}]}}"# + "\n" + nessy)
+            let users = value.events.filter { $0.kind == .user }
+            try require(users.count == 1 && value.requests.count == 1, "Nessy duplicated assistant usageMetadata, duplicate response_id or HTTP 429")
+            let req = value.requests[0]
+            try require(req.userEventID == users[0].id
+                && req.usage.input == 600
+                && req.usage.cacheRead == 400
+                && req.usage.output == 100
+                && req.usage.additional == 50
+                && req.usage.total == 1150
+                && req.reasoning == 50,
+                "Nessy token normalization or prompt attribution failed: \(req)")
+            let reply = value.events.first { $0.kind == .assistant }
+            try require(reply?.thinking?.tokens == 50 && reply?.thinking?.outputTokens == 150,
+                        "Nessy thinking share of output failed: \(String(describing: reply?.thinking))")
+            let summary = TranscriptUsageSummary(transcript: value, day: nil, policy: .init())
+            try require(summary.tools.first?.id == "run_shell_command" && summary.tools.first?.usage.total == 1150,
+                        "Nessy tool summary lost linked functionCall")
         }
         await check("Chat usage: hidden reasoning-only request stays visible") {
             let value = try decode("codex", #"""
@@ -492,5 +519,29 @@ private struct TranscriptUsageFailure: Error, CustomStringConvertible { var desc
                         && abs(baseline.cost - summary.reported.cost) < 1e-9,
                         "\(source) request sum differs from whole original log")
         }
+
+        // Nessy per-request pricing: $0 default tgpt* rule and custom tariff override
+        let nessyOriginal = try decode("nessy", #"{"uuid":"u1","timestamp":"2026-10-01T11:59:59Z","type":"user","message":{"role":"user","parts":[{"text":"Billing prompt"}]}}"# + "\n" + nessy)
+        let nessyDefaultPriced = try await service.price(nessyOriginal, source: "nessy", customPath: executablePath, pricingKey: key)
+        let nessyDefaultSummary = TranscriptUsageSummary(transcript: nessyDefaultPriced, day: nil, policy: .init())
+        try require(nessyDefaultPriced.requests.allSatisfy(\.priced)
+            && nessyDefaultSummary.reported.cost == 0
+            && nessyDefaultSummary.reported.costIsIncomplete != true
+            && nessyDefaultSummary.reported.total == 1150,
+            "Nessy default $0 tgpt pricing failed: \(nessyDefaultSummary.reported)")
+
+        var customPolicy = CustomPricingPolicy.default
+        customPolicy.modelOverrides["tgpt/qwen36-35b-a3b-fp8"] = CustomModelTariff(
+            inputPerMillion: 1.0, outputPerMillion: 2.0, cacheReadPerMillion: 0.5, cacheWritePerMillion: 0, thoughtsPerMillion: 2.0, isUserModified: true
+        )
+        let customKey = try archive.save(configuration: config, customPricing: customPolicy)
+        let nessyCustomPriced = try await service.price(nessyOriginal, source: "nessy", customPath: executablePath, pricingKey: customKey)
+        let nessyCustomSummary = TranscriptUsageSummary(transcript: nessyCustomPriced, day: nil, policy: .init())
+        // 600 * 1e-6 ($0.0006) + 400 * 0.5e-6 ($0.0002) + 100 * 2e-6 ($0.0002) + 50 * 2e-6 ($0.0001) = $0.0011
+        try require(nessyCustomPriced.requests.allSatisfy(\.priced)
+            && abs(nessyCustomSummary.reported.cost - 0.0011) < 1e-9
+            && nessyCustomSummary.reported.costIsIncomplete != true,
+            "Nessy custom tariff override pricing failed: \(nessyCustomSummary.reported)")
+        print("  nessy: \(nessyCustomPriced.requests.count) requests, \(nessyCustomSummary.reported.total) tokens, $0 default / $\(nessyCustomSummary.reported.cost) custom")
     }
 }

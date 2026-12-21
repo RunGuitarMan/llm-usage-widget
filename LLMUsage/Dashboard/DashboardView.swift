@@ -152,6 +152,7 @@ struct DashboardView: View {
     @State private var showTokenDetails = false
     @State private var inspectorSessionID: String?
     @State private var inspectorPresented = false
+    @State private var inspectorWidthReserved = false
     @State private var datePopover: DatePopoverAnchor?
     private enum DatePopoverAnchor { case period, date }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -171,8 +172,8 @@ struct DashboardView: View {
             sidebar
                 .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 250)
         } detail: {
-            // Keep one toolbar owner when detail switches between settings and statistics.
-            VStack(spacing: 0) { detail }
+            // Keep one toolbar owner when detail switches between settings, statistics and languages.
+            VStack(spacing: 0) { detail.id(store.interfaceLanguage) }
                 // Constrain the native column. A content frame minimum can make
                 // Tahoe's split view wider than its window and clip both edges.
                 .navigationSplitViewColumnWidth(min: 520, ideal: 700)
@@ -184,27 +185,51 @@ struct DashboardView: View {
                     // default width while SwiftUI is still collapsing the column.
                     if let id = store.selectedSessionID ?? inspectorSessionID {
                         SessionDetailView(store: store, sessionID: id)
+                            .id(store.interfaceLanguage)
                             .inspectorColumnWidth(min: 280, ideal: 310, max: 360)
                     }
                 }
         }
         .navigationSplitViewStyle(.balanced)
         // The coordinator first expands the native window, then presents the
-        // inspector and reserves its width. Doing both in one layout breaks the
-        // system sidebar's concentric corners on Tahoe.
-        .frame(minWidth: inspectorPresented
+        // inspector and reserves its width; on close, the width stays reserved
+        // until the trailing split-view column finishes collapsing. Doing both
+        // in one layout breaks the system sidebar's concentric corners on Tahoe.
+        .frame(minWidth: (inspectorPresented || inspectorWidthReserved)
                ? DashboardWindowCoordinator.inspectorMinimumWidth : DashboardWindowCoordinator.minimumWidth, minHeight: 560)
         .task(id: InspectorRequest(sessionID: requestedSessionID, connected: dashboardWindow.isConnected)) {
             guard !Task.isCancelled else { return }
-            guard let id = requestedSessionID else { presentInspector(false); return }
+            guard let id = requestedSessionID else {
+                presentInspector(false)
+                if inspectorWidthReserved || inspectorSessionID != nil {
+                    await dashboardWindow.finishClosingInspector()
+                    if requestedSessionID == nil && !inspectorPresented {
+                        inspectorWidthReserved = false
+                        inspectorSessionID = nil
+                    }
+                }
+                return
+            }
             guard dashboardWindow.isConnected else { return }
             inspectorSessionID = id
             await dashboardWindow.prepareForInspector()
             guard !Task.isCancelled else { return }
+            inspectorWidthReserved = true
             presentInspector(true)
         }
         .onChange(of: inspectorPresented) { _, presented in
-            if !presented { store.selectedSessionID = nil }
+            if !presented {
+                store.selectedSessionID = nil
+                if inspectorWidthReserved || inspectorSessionID != nil {
+                    Task { @MainActor in
+                        await dashboardWindow.finishClosingInspector()
+                        if !inspectorPresented && requestedSessionID == nil {
+                            inspectorWidthReserved = false
+                            inspectorSessionID = nil
+                        }
+                    }
+                }
+            }
         }
         .onChange(of: store.tab) { _, tab in if tab == .settings { store.selectedSessionID = nil } }
         .onChange(of: store.sourceFilter) { _, _ in

@@ -10,6 +10,9 @@ import Foundation
     func usePartialHistory() { partialHistory = true }
     func releaseResponse() { fixture = .normal }
     func fetch(day: UsageDay, customPath: String, mode: UsageUpdateMode) async throws -> UsageSnapshot {
+        try await fetch(day: day, customPath: customPath, mode: mode, customPricing: .default)
+    }
+    func fetch(day: UsageDay, customPath: String, mode: UsageUpdateMode, customPricing: CustomPricingPolicy) async throws -> UsageSnapshot {
         fetchCount += 1
         let request = revision
         repeat {
@@ -22,6 +25,12 @@ import Foundation
         let selected = partialHistory && day != UsageDay(timezone: day.timezone) ? ReviewFixture.partial : fixture
         var data = selected.snapshot(day: day) ?? SampleData.multiSourceSnapshot()
         data.day = day
+        if mode == .claudeOnly && ![.providers, .navigation].contains(selected) {
+            data.sessions = data.sessions.filter { $0.sourceID == "claude" }
+        }
+        if ![.providers, .zero, .partial].contains(selected) {
+            data = customPricing.applying(to: data, includeDirectOverrides: true)
+        }
         return data
     }
     func diagnose(customPath: String, forceDetect: Bool) async throws -> CLIDiagnostics {

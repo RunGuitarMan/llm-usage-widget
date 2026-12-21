@@ -9,13 +9,14 @@ struct ClaudeTelemetryPresentation: ViewModifier {
     var maintenancePresented: Bool
     func body(content: Content) -> some View {
         content.modifier(TelemetrySheets(coordinator: store.telemetry, timezone: store.timezone, pricingKey: store.snapshot?.pricingKey,
-                                         maintenancePresented: maintenancePresented))
+                                         language: store.interfaceLanguage, maintenancePresented: maintenancePresented))
     }
 }
 private struct TelemetrySheets: ViewModifier {
     @ObservedObject var coordinator: ClaudeTelemetryCoordinator
     var timezone: String
     var pricingKey: String?
+    var language: InterfaceLanguage
     var maintenancePresented: Bool
     func body(content: Content) -> some View {
         content
@@ -36,10 +37,12 @@ private struct TelemetrySheets: ViewModifier {
                     }
                 }.padding(26).frame(width: 540).accessibilityIdentifier("telemetry-onboarding")
                     .background { if ManualReviewController.active != nil { TelemetryReviewProbe(kind: "onboarding") } }
+                    .id(language)
             }
-            .sheet(isPresented: $coordinator.presentsSetup, onDismiss: coordinator.cancelSetup) { ClaudeTelemetrySetup(coordinator: coordinator) }
+            .sheet(isPresented: $coordinator.presentsSetup, onDismiss: coordinator.cancelSetup) { ClaudeTelemetrySetup(coordinator: coordinator).id(language) }
             .sheet(isPresented: $coordinator.presentsExport) {
                 ClaudeTelemetryExportView(coordinator: coordinator, timezone: timezone, pricingKey: pricingKey, initialIDs: coordinator.exportSessionIDs)
+                    .id(language)
             }
             .task {
                 try? await Task.sleep(for: .milliseconds(700))

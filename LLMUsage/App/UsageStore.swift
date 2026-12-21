@@ -12,7 +12,18 @@ enum DataPeriod: String, CaseIterable, Identifiable {
 
 @MainActor
 final class UsageStore: ObservableObject {
+    nonisolated static let customPricingDefaultsKey = "customPricingPolicy.v1"
+
+    nonisolated static func loadCustomPricingPolicy(from defaults: UserDefaults) -> CustomPricingPolicy {
+        guard let data = defaults.data(forKey: customPricingDefaultsKey),
+              let decoded = try? JSONDecoder().decode(CustomPricingPolicy.self, from: data) else {
+            return .default
+        }
+        return decoded
+    }
+
     @Published var tab: DashboardTab = .overview
+    @Published var settingsTab: SettingsSectionTab = .general
     @Published var sessionList = SessionListState()
     @Published private(set) var sessionNavigationID = UUID()
     @Published var selectedSessionID: String?
@@ -68,10 +79,13 @@ final class UsageStore: ObservableObject {
     @Published var budgetEnabled: Bool { didSet { defaults.set(budgetEnabled, forKey: "budgetEnabled"); preferencesChanged() } }
     @Published private(set) var budgetAmount: Double
     @Published private(set) var modelExclusionPolicy: ModelExclusionPolicy
+    @Published private(set) var customPricingPolicy: CustomPricingPolicy
+    @Published private(set) var discoveredNessyModels: [String] = []
     var dailyBudget: Double? { budgetEnabled ? DailyBudget.validAmount(budgetAmount) : nil }
     var dataContext: UsageDataContext {
         .init(timezone: timezone, customPath: service.engineID == nil ? customPath : "",
-              updateMode: updateMode, engineID: service.engineID)
+              updateMode: updateMode, engineID: service.engineID,
+              customPricingFingerprint: customPricingPolicy.fingerprint)
     }
     @Published private(set) var maintenanceInProgress = false
 
@@ -169,12 +183,13 @@ final class UsageStore: ObservableObject {
         budgetEnabled = defaults.bool(forKey: "budgetEnabled")
         budgetAmount = DailyBudget.validAmount(defaults.object(forKey: "budgetAmount") as? Double) ?? 25
         modelExclusionPolicy = .init(overrides: defaults.dictionary(forKey: "modelInclusionOverrides") as? [String: Bool] ?? [:])
+        customPricingPolicy = Self.loadCustomPricingPolicy(from: defaults)
         L10n.preference = interfaceLanguage
         if demo {
             var data = SampleData.multiSourceSnapshot()
             data.dataContext = dataContext
             data.day = UsageDay(date: data.generatedAt, timezone: timezone)
-            data = data.applyingExclusions(modelExclusionPolicy)
+            data = customPricingPolicy.applying(to: data).applyingExclusions(modelExclusionPolicy)
             history = SampleData.history(now: data.generatedAt, context: dataContext).applyingExclusions(modelExclusionPolicy)
             history?.record(data, today: data.day)
             snapshot = data
@@ -339,6 +354,103 @@ final class UsageStore: ObservableObject {
     }
 
     var excludedModels: [String] { knownModels.filter { !modelExclusionPolicy.includes($0) } }
+
+    var knownTGPTModels: [String] {
+        var names = CustomPricingPolicy.presetTGPTModels
+            + discoveredNessyModels.filter(CustomPricingPolicy.isTGPTModel)
+            + knownModels.filter(CustomPricingPolicy.isTGPTModel)
+            + customPricingPolicy.modelOverrides.keys.filter(CustomPricingPolicy.isTGPTModel)
+        names = names.map(CustomPricingPolicy.normalizeModelKey).filter { !$0.isEmpty }
+        return Array(Set(names)).sorted()
+    }
+
+    func refreshDiscoveredModels() async {
+        guard !isDemo, !isManualReview else { return }
+        let found = await Task.detached(priority: .utility) {
+            Array(NessyUsageService.discoverModels()).sorted()
+        }.value
+        if discoveredNessyModels != found {
+            discoveredNessyModels = found
+        }
+    }
+
+    @discardableResult
+    func setCustomModelTariff(_ tariff: CustomModelTariff, for model: String) -> Bool {
+        let key = CustomPricingPolicy.normalizeModelKey(model)
+        guard !key.isEmpty, tariff.isValid else { return false }
+        var modified = tariff
+        modified.isUserModified = true
+        var policy = customPricingPolicy
+        policy.modelOverrides[key] = modified
+        applyCustomPricingPolicy(policy)
+        return true
+    }
+
+    func removeCustomModelTariff(for model: String) {
+        let key = CustomPricingPolicy.normalizeModelKey(model)
+        guard !key.isEmpty, customPricingPolicy.modelOverrides[key] != nil else { return }
+        var policy = customPricingPolicy
+        policy.modelOverrides.removeValue(forKey: key)
+        applyCustomPricingPolicy(policy)
+    }
+
+    @discardableResult
+    func setCustomPrefixTariff(_ tariff: CustomModelTariff, for prefix: String) -> Bool {
+        let key = CustomPricingPolicy.normalizePrefixKey(prefix)
+        guard !key.isEmpty, tariff.isValid else { return false }
+        var modified = tariff
+        modified.isUserModified = true
+        var policy = customPricingPolicy
+        policy.disabledPrefixes.remove(key)
+        policy.prefixOverrides[key] = modified
+        applyCustomPricingPolicy(policy)
+        return true
+    }
+
+    func resetCustomPrefixTariff(for prefix: String) {
+        let key = CustomPricingPolicy.normalizePrefixKey(prefix)
+        guard !key.isEmpty else { return }
+        var policy = customPricingPolicy
+        policy.prefixOverrides.removeValue(forKey: key)
+        policy.disabledPrefixes.remove(key)
+        applyCustomPricingPolicy(policy)
+    }
+
+    func removeCustomPrefixTariff(for prefix: String) {
+        let key = CustomPricingPolicy.normalizePrefixKey(prefix)
+        guard !key.isEmpty, CustomPricingPolicy.builtInPrefixDefaults[key] == nil else {
+            resetCustomPrefixTariff(for: prefix)
+            return
+        }
+        var policy = customPricingPolicy
+        policy.prefixOverrides.removeValue(forKey: key)
+        applyCustomPricingPolicy(policy)
+    }
+
+    func resetAllCustomPricing() {
+        applyCustomPricingPolicy(.default)
+    }
+
+    private func applyCustomPricingPolicy(_ policy: CustomPricingPolicy) {
+        guard policy != customPricingPolicy else { return }
+        customPricingPolicy = policy
+        if policy.hasExplicitOverrides, let encoded = try? JSONEncoder().encode(policy) {
+            defaults.set(encoded, forKey: Self.customPricingDefaultsKey)
+        } else {
+            defaults.removeObject(forKey: Self.customPricingDefaultsKey)
+        }
+        if isDemo {
+            var data = SampleData.multiSourceSnapshot()
+            data.dataContext = dataContext
+            data.day = UsageDay(date: data.generatedAt, timezone: timezone)
+            data = policy.applying(to: data).applyingExclusions(modelExclusionPolicy)
+            snapshot = data
+            todaySnapshot = data
+            cacheSnapshot(data)
+            return
+        }
+        configurationChanged()
+    }
 
     func setModelIncluded(_ included: Bool, model: String) {
         let key = ModelExclusionPolicy.key(model)
@@ -676,10 +788,16 @@ final class UsageStore: ObservableObject {
         lastAttempt = now()
         error = nil
         let today = UsageDay(date: now(), timezone: context.timezone)
+        let pricingPolicy = customPricingPolicy
         schedule.prepare(day: today, at: now())
         refreshMode = schedule.mode
         do {
-            var data = try await service.fetch(day: today, customPath: context.customPath, mode: context.updateMode ?? .allAgents)
+            var data = try await service.fetch(
+                day: today,
+                customPath: context.customPath,
+                mode: context.updateMode ?? .allAgents,
+                customPricing: pricingPolicy
+            )
             try Task.checkCancellation()
             guard revision == generation else { return }
             // A query spanning midnight must not seed today's schedule with
@@ -794,7 +912,12 @@ final class UsageStore: ObservableObject {
         if force || data?.canReuse(for: day, now: now(), liveInterval: refreshInterval) != true {
             historicalRequest += 1
             let request = historicalRequest
-            let fetched = try await service.fetch(day: day, customPath: context.customPath, mode: context.updateMode ?? .allAgents)
+            let fetched = try await service.fetch(
+                day: day,
+                customPath: context.customPath,
+                mode: context.updateMode ?? .allAgents,
+                customPricing: customPricingPolicy
+            )
             try Task.checkCancellation()
             guard revision == generation else { return nil }
             guard request >= acceptedHistoricalRequests[day.cacheKey, default: 0] else { return cache[day.cacheKey] }
@@ -958,6 +1081,9 @@ extension UsageStore {
         historyTask?.cancel()
         historyTask = nil
         refreshIdentity = UUID()
+        settingsTab = .general
+        customPricingPolicy = .default
+        defaults.removeObject(forKey: Self.customPricingDefaultsKey)
         configurationChanged()
         refreshLoop?.cancel()
         restored = false

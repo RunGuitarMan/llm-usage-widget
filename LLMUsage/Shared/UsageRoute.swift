@@ -44,6 +44,17 @@ enum DashboardTab: String, CaseIterable, Identifiable {
     }
 }
 
+enum SettingsSectionTab: String, CaseIterable, Identifiable, Sendable {
+    case general, pricing
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .general: return L10n.text("Основные")
+        case .pricing: return L10n.text("Тарифы")
+        }
+    }
+}
+
 enum UsageRoute: Equatable {
     case overview, sessions, session(String), settings
     case datedSessions(UsageDay), datedSession(String, UsageDay)

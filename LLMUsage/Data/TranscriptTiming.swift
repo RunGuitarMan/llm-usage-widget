@@ -250,7 +250,115 @@ enum TranscriptTimingParser {
                 }
             }
         }
+        if source == "nessy" {
+            annotateNessy(&transcript, records: records, userIndexes: userIndexes, attribution: attribution)
+        }
         return TranscriptToolDiagnostics.annotate(transcript)
+    }
+
+    private static func annotateNessy(
+        _ transcript: inout SessionTranscript,
+        records: [TranscriptRecord],
+        userIndexes: [String: Int],
+        attribution: TranscriptUserAttribution
+    ) {
+        var eventIndexByID: [String: Int] = [:]
+        var eventIndexByUUID: [String: [Int]] = [:]
+        var eventIndexByParentUUID: [String: [Int]] = [:]
+        for (idx, event) in transcript.events.enumerated() {
+            eventIndexByID[event.id] = idx
+            guard event.kind == .assistant || event.kind == .thinking || (event.kind == .tool && !event.isToolResultOnly) else { continue }
+            for rec in event.records {
+                let obj = rec.parsedObject
+                if let u = (obj["uuid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty {
+                    eventIndexByUUID[u, default: []].append(idx)
+                }
+                if let p = (obj["parentUuid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
+                    eventIndexByParentUUID[p, default: []].append(idx)
+                }
+            }
+        }
+        var openToolsByName: [String: [Int]] = [:]
+        for (idx, event) in transcript.events.enumerated() where event.kind == .tool && !event.isToolResultOnly {
+            openToolsByName[event.title, default: []].append(idx)
+        }
+        var turnDurationByUser: [Int: (duration: Double, count: Int, output: Int64, end: Date?)] = [:]
+        var seenResponses = Set<String>()
+
+        for record in records {
+            let root = record.parsedObject
+            guard root["type"] as? String == "system",
+                  root["subtype"] as? String == "ui_telemetry",
+                  let uiEvent = TranscriptJSON.object(root["systemPayload"])["uiEvent"] as? [String: Any],
+                  let eventName = uiEvent["event.name"] as? String else { continue }
+            let eventDate = date(uiEvent["event.timestamp"]) ?? date(root["timestamp"])
+            let duration = milliseconds(uiEvent["duration_ms"])
+
+            if eventName == "nessy-cli.tool_call",
+               let toolName = (uiEvent["function_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !toolName.isEmpty {
+                var queue = openToolsByName[toolName] ?? []
+                if !queue.isEmpty {
+                    let toolIdx = queue.removeFirst()
+                    openToolsByName[toolName] = queue
+                    let failed = (uiEvent["success"] as? Bool == false)
+                        || ["error", "failed"].contains((uiEvent["status"] as? String ?? "").lowercased())
+                    if failed { transcript.events[toolIdx].isError = true }
+                    if let duration {
+                        transcript.events[toolIdx].timing = TranscriptTiming(
+                            kind: .tool,
+                            start: transcript.events[toolIdx].timestamp,
+                            end: eventDate,
+                            duration: duration,
+                            evidence: .recorded
+                        )
+                    }
+                }
+            } else if eventName == "nessy-cli.api_response",
+                      TranscriptUsageParser.number(uiEvent["status_code"] ?? 0) == 200 {
+                let responseID = (uiEvent["response_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !responseID.isEmpty, !seenResponses.insert(responseID).inserted { continue }
+                let out = (uiEvent["output_token_count"].flatMap(TranscriptUsageParser.number) ?? 0)
+                    + (uiEvent["thoughts_token_count"].flatMap(TranscriptUsageParser.number) ?? 0)
+                let subagent = (uiEvent["subagent_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if subagent.isEmpty, let duration {
+                    let parentUUID = (root["parentUuid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let uuid = (root["uuid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let candidates = (!parentUUID.isEmpty ? eventIndexByUUID[parentUUID] : nil)
+                        ?? (!uuid.isEmpty ? eventIndexByParentUUID[uuid] : nil)
+                        ?? []
+                    for target in candidates where transcript.events[target].kind == .assistant || transcript.events[target].kind == .thinking {
+                        if transcript.events[target].timing?.evidence != .recorded {
+                            transcript.events[target].timing = TranscriptTiming(
+                                kind: .message,
+                                end: eventDate,
+                                duration: duration,
+                                outputTokens: out > 0 ? out : nil,
+                                evidence: .recorded
+                            )
+                        }
+                    }
+                }
+                if let userID = attribution.owners[record.id], let userIdx = userIndexes[userID], let duration {
+                    var current = turnDurationByUser[userIdx] ?? (0, 0, 0, nil)
+                    current.duration += duration
+                    current.count += 1
+                    current.output += out
+                    if let eventDate, current.end == nil || eventDate > current.end! { current.end = eventDate }
+                    turnDurationByUser[userIdx] = current
+                }
+            }
+        }
+        for (userIdx, acc) in turnDurationByUser where acc.count > 0 {
+            transcript.events[userIdx].timing = TranscriptTiming(
+                kind: .processing,
+                start: transcript.events[userIdx].timestamp,
+                end: acc.end,
+                duration: acc.duration,
+                outputTokens: acc.output > 0 ? acc.output : nil,
+                evidence: .recorded
+            )
+        }
     }
 
     private static func object(_ text: String) -> [String: Any] {

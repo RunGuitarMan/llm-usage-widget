@@ -32,11 +32,17 @@ import AppKit
         #endif
         try await WindowChromeChecks.run(review)
         try await HealthChecks.run(review)
+        try WindowChromeChecks.verifySidebarRadius(window, "HealthChecks")
         try await DateNavigationChecks.run(review)
+        try WindowChromeChecks.verifySidebarRadius(window, "DateNavigationChecks")
         try await WindowChecks.run(review)
+        try WindowChromeChecks.verifySidebarRadius(window, "WindowChecks")
         try await SessionNavigationChecks.run(review)
+        try WindowChromeChecks.verifySidebarRadius(window, "SessionNavigationChecks")
         try await ProviderChecks.run(review)
+        try WindowChromeChecks.verifySidebarRadius(window, "ProviderChecks")
         try await TelemetryReview.run(review)
+        try WindowChromeChecks.verifySidebarRadius(window, "TelemetryReview")
         #if MANUAL_REVIEW
         try await TranscriptServiceChecks.run(review)
         #endif
@@ -45,9 +51,13 @@ import AppKit
             try require(review.dashboard === window, "Scenario replaced the production window")
             if case let .dashboard(_, _, option) = scenario.target {
                 try toolbar()
+                try WindowChromeChecks.verifySidebarRadius(window, "scenario \(scenario.id)")
                 if option == "inspector" {
                     try require(review.store.selectedSessionID != nil, "Inspector selection lost during scenario transition")
                 }
+            }
+            if case .transition = scenario.target {
+                try WindowChromeChecks.verifySidebarRadius(window, "scenario \(scenario.id)")
             }
             if case .chat = scenario.target {
                 try require(window.attachedSheet != nil, "Chat bypassed the production sheet: \(scenario.id), selection=\(review.store.selectedSessionID ?? "nil"), requested=\(review.store.reviewChatPresented)")
@@ -67,6 +77,7 @@ import AppKit
         print("PASS Long-message layout remains responsive across dark compact sheet transitions")
         try await select("inspector-long")
         try require(review.store.selectedSessionID != nil, "Closing chat discarded the inspector scenario selection")
+        try WindowChromeChecks.verifySidebarRadius(window, "inspector-long after chat")
         for language in [InterfaceLanguage.russian, .english] {
             review.language = language
             review.changePresentation()
@@ -75,6 +86,7 @@ import AppKit
                 for step in 0...6 {
                     try await select("transition-\(step)")
                     try toolbar()
+                    try WindowChromeChecks.verifySidebarRadius(window, "transition-\(step) (\(language.rawValue) pass \(pass))")
                     let count = window.toolbar?.items.compactMap(\.view).count ?? 0
                     if pass == 0 { counts[step] = count }
                     else { try require(count == counts[step], "Toolbar accumulated controls across transitions") }

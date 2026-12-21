@@ -5,6 +5,7 @@ private final class PricingArchiveMemo: @unchecked Sendable {
     struct LookupKey: Hashable {
         var directory: String
         var configuration: Data
+        var customPricingFingerprint: String
         var codexTier: String
         var engineID: String?
     }
@@ -36,10 +37,22 @@ struct TranscriptPricingArchive: Sendable {
     var directory = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/LLMUsage/Pricing/Reports", isDirectory: true)
 
-    func save(configuration: Data, environment: [String: String] = [:], engineID: String? = nil) throws -> String {
+    func save(
+        configuration: Data,
+        customPricing: CustomPricingPolicy = .default,
+        catalogPrices: ClaudePricingOverrides = [:],
+        environment: [String: String] = [:],
+        engineID: String? = nil
+    ) throws -> String {
         let codexTier = Self.codexFallbackTier(environment: environment)
-        let lookup = PricingArchiveMemo.LookupKey(directory: directory.path, configuration: configuration,
-                                                  codexTier: codexTier, engineID: engineID)
+        let customFingerprint = customPricing.fingerprint ?? "default"
+        let lookup = PricingArchiveMemo.LookupKey(
+            directory: directory.path,
+            configuration: configuration,
+            customPricingFingerprint: customFingerprint,
+            codexTier: codexTier,
+            engineID: engineID
+        )
         if let cached = Self.memo.get(lookup) {
             let existing = directory.appendingPathComponent(cached.key + ".json")
             if (try? existing.resourceValues(forKeys: [.fileSizeKey]).fileSize) == cached.byteCount {
@@ -48,6 +61,15 @@ struct TranscriptPricingArchive: Sendable {
         }
         var archive = try Self.configurations(configuration: configuration, environment: environment)
         archive["_engineID"] = engineID
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        if let customData = try? encoder.encode(customPricing),
+           let customJSON = try? JSONSerialization.jsonObject(with: customData) {
+            archive["_customPricing"] = customJSON
+        }
+        if !catalogPrices.isEmpty {
+            archive["_catalogPrices"] = catalogPrices
+        }
         let data = try JSONSerialization.data(withJSONObject: archive, options: [.sortedKeys])
         let key = HexDigest.sha256(data)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
@@ -146,6 +168,36 @@ struct TranscriptPricingArchive: Sendable {
         }
         return try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys])
     }
+
+    func customPricingContext(
+        key: String,
+        expectedEngineID: String? = nil
+    ) throws -> (customPricing: CustomPricingPolicy, catalogPrices: ClaudePricingOverrides) {
+        guard key.count == 64, key.allSatisfy({ $0.isHexDigit && !$0.isUppercase }) else { throw URLError(.cannotParseResponse) }
+        let file = directory.appendingPathComponent(key + ".json")
+        guard (try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) <= ClaudePricingCache.maximumBytes else { throw UsageError.outputTooLarge }
+        let data = try Data(contentsOf: file)
+        guard HexDigest.sha256(data) == key,
+              let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw URLError(.cannotParseResponse) }
+        if let expectedEngineID, root["_engineID"] as? String != expectedEngineID {
+            throw UsageError.runtimeUnavailable
+        }
+        var policy: CustomPricingPolicy = .default
+        if let rawPolicy = root["_customPricing"],
+           let policyData = try? JSONSerialization.data(withJSONObject: rawPolicy),
+           let decoded = try? JSONDecoder().decode(CustomPricingPolicy.self, from: policyData) {
+            policy = decoded
+        }
+        var catalog: ClaudePricingOverrides = [:]
+        if let rawCatalog = root["_catalogPrices"] as? [String: [String: Double]] {
+            catalog = rawCatalog
+        } else if let nessy = root["nessy"] as? [String: Any],
+                  let defaults = nessy["defaults"] as? [String: Any],
+                  let overrides = defaults["pricingOverrides"] as? [String: [String: Double]] {
+            catalog = overrides
+        }
+        return (policy, catalog)
+    }
 }
 
 struct TranscriptCostService: Sendable {
@@ -154,10 +206,14 @@ struct TranscriptCostService: Sendable {
     var resolver = CCUsageExecutableResolver()
     var runner = ProcessRunner(timeout: 90)
     var telemetryStore: ClaudeTelemetryStore?
+    var customPricing: CustomPricingPolicy? = nil
 
     func price(_ original: SessionTranscript, source: String, customPath: String, pricingKey: String?,
                timezone: String = "UTC", distributeMultiDayRemainders: Bool = true) async throws -> SessionTranscript {
         guard original.usageSupported, !original.requests.isEmpty || (source == "claude" && original.claudeSessionID != nil) else { return original }
+        if source == "nessy" {
+            return try await priceNessy(original, pricingKey: pricingKey)
+        }
         if let runtime {
             return try await runtime.withExecutable { executable in
                 try await price(original, source: source, pricingKey: pricingKey, executable: executable,
@@ -167,6 +223,41 @@ struct TranscriptCostService: Sendable {
         return try await price(original, source: source, pricingKey: pricingKey,
                                executable: try await resolver.resolve(customPath: customPath),
                                timezone: timezone, distributeMultiDayRemainders: distributeMultiDayRemainders)
+    }
+
+    private func priceNessy(_ original: SessionTranscript, pricingKey: String?) async throws -> SessionTranscript {
+        var transcript = original
+        let expectedEngine = runtime == nil ? nil : CCUsageManifest.bundled?.engineID
+        let policy: CustomPricingPolicy
+        let catalogPrices: ClaudePricingOverrides
+        if let pricingKey, let saved = try? archive.customPricingContext(key: pricingKey, expectedEngineID: expectedEngine) {
+            policy = saved.customPricing
+            catalogPrices = saved.catalogPrices
+        } else {
+            policy = customPricing ?? UsageStore.loadCustomPricingPolicy(from: .standard)
+            catalogPrices = (try? await ClaudePricingCache.sharedTranscript.refresh()) ?? [:]
+            if pricingKey != nil {
+                transcript.usageUncertain = true
+                transcript.notices.append(L10n.text("Версия расчёта или тарифы исходного отчёта отличаются. Стоимость пересчитана; обновите статистику для сверки."))
+            }
+        }
+        for index in transcript.requests.indices where !transcript.requests[index].isReplay {
+            let request = transcript.requests[index]
+            if request.usage.total == 0 {
+                transcript.requests[index].usage = .init(costIsIncomplete: false)
+                transcript.requests[index].priced = true
+                continue
+            }
+            transcript.requests[index].usage = NessyUsageService.price(
+                model: request.model,
+                usage: request.usage,
+                customPricing: policy,
+                catalogPrices: catalogPrices
+            )
+            transcript.requests[index].priced = true
+        }
+        transcript.id = UUID()
+        return transcript
     }
     private func price(_ original: SessionTranscript, source: String, pricingKey: String?, executable: URL,
                        timezone: String, distributeMultiDayRemainders: Bool) async throws -> SessionTranscript {
@@ -183,15 +274,33 @@ struct TranscriptCostService: Sendable {
         }
         guard !transcript.requests.isEmpty || telemetry?.events.isEmpty == false else { return transcript }
         let configuration: Data
-        if let pricingKey, let saved = try? archive.configuration(key: pricingKey, source: source, expectedEngineID: runtime == nil ? nil : CCUsageManifest.bundled?.engineID) {
-            configuration = saved
+        let activeCustomPricing: CustomPricingPolicy
+        let expectedEngine = runtime == nil ? nil : CCUsageManifest.bundled?.engineID
+        if let pricingKey, let saved = try? archive.configuration(key: pricingKey, source: source, expectedEngineID: expectedEngine) {
+            activeCustomPricing = (try? archive.customPricingContext(key: pricingKey, expectedEngineID: expectedEngine).customPricing)
+                ?? customPricing ?? UsageStore.loadCustomPricingPolicy(from: .standard)
+            configuration = Self.injectingCustomPricing(into: saved, customPricing: activeCustomPricing, requests: transcript.requests)
         } else {
             // Old snapshots have no tariff receipt. They remain readable, but a
             // calculation at today's rates cannot claim to verify an old report.
+            activeCustomPricing = customPricing ?? UsageStore.loadCustomPricingPolicy(from: .standard)
             let prices = try await ClaudePricingCache.sharedTranscript.refresh()
-            let config = try CCUsagePricingConfiguration.contents(prices: prices, environment: (runtime == nil ? ProcessRunner.environment(for: executable) : CCUsageRuntime.environment()))
-            let key = try archive.save(configuration: config, environment: (runtime == nil ? ProcessRunner.environment(for: executable) : CCUsageRuntime.environment()), engineID: runtime == nil ? nil : CCUsageManifest.bundled?.engineID)
-            configuration = try archive.configuration(key: key, source: source)
+            let env = runtime == nil ? ProcessRunner.environment(for: executable) : CCUsageRuntime.environment()
+            let config = try CCUsagePricingConfiguration.contents(
+                prices: prices,
+                customPricing: activeCustomPricing,
+                candidateModels: Set(transcript.requests.map(\.model)),
+                environment: env
+            )
+            let key = try archive.save(
+                configuration: config,
+                customPricing: activeCustomPricing,
+                catalogPrices: prices,
+                environment: env,
+                engineID: expectedEngine
+            )
+            let saved = try archive.configuration(key: key, source: source)
+            configuration = Self.injectingCustomPricing(into: saved, customPricing: activeCustomPricing, requests: transcript.requests)
             transcript.usageUncertain = true
             transcript.notices.append(L10n.text("Версия расчёта или тарифы исходного отчёта отличаются. Стоимость пересчитана; обновите статистику для сверки."))
         }
@@ -243,6 +352,31 @@ struct TranscriptCostService: Sendable {
         }
         transcript.id = UUID()
         return transcript
+    }
+
+    private static func injectingCustomPricing(
+        into configuration: Data,
+        customPricing: CustomPricingPolicy,
+        requests: [TranscriptRequest]
+    ) -> Data {
+        let candidates = Set(requests.map(\.model).filter { !$0.isEmpty })
+        let extra = customPricing.overridesMap(for: candidates)
+        guard !extra.isEmpty,
+              var root = (try? JSONSerialization.jsonObject(with: configuration)) as? [String: Any] else {
+            return configuration
+        }
+        var defaults = root["defaults"] as? [String: Any] ?? [:]
+        var overrides = defaults["pricingOverrides"] as? [String: Any] ?? [:]
+        for (model, rates) in extra {
+            if overrides[model] != nil && customPricing.tariff(for: model)?.isUserModified != true {
+                continue
+            }
+            let existing = overrides[model] as? [String: Any] ?? [:]
+            overrides[model] = existing.merging(rates as [String: Any]) { _, custom in custom }
+        }
+        defaults["pricingOverrides"] = overrides
+        root["defaults"] = defaults
+        return (try? JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])) ?? configuration
     }
 
     static func prepare(_ requests: [TranscriptRequest], source: String, root: URL, configuration: Data) throws {

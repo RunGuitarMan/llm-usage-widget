@@ -221,12 +221,14 @@ enum ReviewSize: String, CaseIterable, Identifiable {
                 case "expanded": store.sessionList.setExpanded(true)
                 case "no-results": store.sessionList = .init(isExpanded: true, query: "no-matching-session")
                 case "source": store.sourceFilter = "codex"
+                case "source-nessy": store.sourceFilter = "nessy"
                 case "yesterday": store.period = .yesterday; await store.selectPeriod()
                 case "calendar":
                     await store.selectCustomDate(Date().addingTimeInterval(-3 * 86400))
                     store.budgetEnabled = true
                     _ = store.setBudgetAmount(100)
                 case "budget": store.budgetEnabled = true; _ = store.setBudgetAmount(10)
+                case "pricing": store.settingsTab = .pricing
                 case "excluded": store.setModelIncluded(false, model: "gpt-6-astra")
                 case "inspector": store.selectedSessionID = store.snapshot?.sessions.first?.id
                 default: break
@@ -236,7 +238,7 @@ enum ReviewSize: String, CaseIterable, Identifiable {
                     catch { persistenceError = "Synthetic telemetry scenario failed" }
                 }
                 if fixture == .missing { await store.testCLI() }
-                showDashboard()
+                await settleDashboardPresentation()
             case let .transition(step):
                 if lastTransition != step - 1 || step == 0 { await prepare(.normal) }
                 guard !Task.isCancelled else { return }
@@ -249,7 +251,7 @@ enum ReviewSize: String, CaseIterable, Identifiable {
                 default: store.navigate(.overview)
                 }
                 lastTransition = step
-                showDashboard()
+                await settleDashboardPresentation()
             case let .chat(kind):
                 // Reuse the existing inspector while switching chat fixtures, as a user does.
                 // Closing/reopening the native inspector mid-dismissal can discard its new selection.
@@ -257,8 +259,13 @@ enum ReviewSize: String, CaseIterable, Identifiable {
                 guard !Task.isCancelled else { return }
                 chatKind = kind
                 if kind == "telemetry" { try? await TelemetryReview.configure(store.telemetry, mode: "receiving") }
-                store.selectedSessionID = store.snapshot?.sessions.first?.id
-                showDashboard()
+                if kind == "nessy" {
+                    store.selectedSessionID = store.snapshot?.sessions.first(where: { $0.sourceID == "nessy" })?.id
+                        ?? store.snapshot?.sessions.first?.id
+                } else {
+                    store.selectedSessionID = store.snapshot?.sessions.first?.id
+                }
+                await settleDashboardPresentation()
                 store.requestReviewChat(true)
                 for _ in 0..<40 {
                     if dashboard?.attachedSheet != nil { break }
@@ -344,11 +351,104 @@ enum ReviewSize: String, CaseIterable, Identifiable {
         resizeDashboard()
     }
 
+    private func settleDashboardPresentation() async {
+        presentDashboard?()
+        if let dashboard {
+            let wantsInspector = store.tab != .settings && store.selectedSessionID != nil
+            for _ in 0..<60 {
+                if Task.isCancelled { return }
+                if wantsInspector {
+                    if dashboard.contentMinSize.width >= DashboardWindowCoordinator.inspectorMinimumWidth { break }
+                } else {
+                    if dashboard.contentMinSize.width <= DashboardWindowCoordinator.minimumWidth
+                        && DashboardWindowCoordinator.isInspectorCollapsed(in: dashboard) { break }
+                }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        guard !Task.isCancelled else { return }
+        resizeDashboard()
+    }
+
     private func resizeDashboard() {
-        dashboard?.setContentSize(.init(width: max(size.width, store.selectedSessionID == nil ? 860 : 1160),
-                                       height: size == .compact ? 620 : 760))
+        if let dashboard {
+            let inspectorOpen = (store.tab != .settings && store.selectedSessionID != nil)
+                || dashboard.contentMinSize.width > DashboardWindowCoordinator.minimumWidth
+                || !DashboardWindowCoordinator.isInspectorCollapsed(in: dashboard)
+            let minAllowed = inspectorOpen
+                ? DashboardWindowCoordinator.inspectorMinimumWidth
+                : DashboardWindowCoordinator.minimumWidth
+            dashboard.setContentSize(.init(width: max(size.width, minAllowed),
+                                           height: size == .compact ? 620 : 760))
+        }
         dashboard?.attachedSheet?.setContentSize(.init(width: size == .compact ? 680 : size == .standard ? 900 : 1100,
                                                        height: size == .compact ? 640 : 760))
+    }
+
+    private static func nessySampleTranscript(policy: CustomPricingPolicy) -> SessionTranscript {
+        let base = UsageDay().date.addingTimeInterval(11 * 3600 + 15 * 60)
+        func ts(_ offset: Double) -> String { base.addingTimeInterval(offset).ISO8601Format() }
+        let records: [[String: Any]] = [
+            ["uuid": "u1", "sessionId": "02fd6142-32d6-4ced-a5fb-2e0e9ce6f39b", "timestamp": ts(0), "type": "user",
+             "cwd": "/Users/dev/Projects/nessy-service", "message": ["role": "user", "parts": [["text": "Проверь статус сервиса Nessy и подсуммируй логи"]]]],
+            ["uuid": "a1", "parentUuid": "u1", "sessionId": "02fd6142-32d6-4ced-a5fb-2e0e9ce6f39b", "timestamp": ts(2), "type": "assistant",
+             "model": "tgpt/qwen36-35b-a3b-fp8", "message": ["role": "model", "parts": [
+                ["text": "Сначала проверю конфигурацию и состояние воркеров через статус CLI.", "thought": true],
+                ["functionCall": ["id": "c1", "name": "run_shell_command", "args": ["command": "nessy status --json"]]]
+             ]], "usageMetadata": ["promptTokenCount": 18400, "candidatesTokenCount": 1200, "thoughtsTokenCount": 1600, "totalTokenCount": 21200, "cachedContentTokenCount": 12000]],
+            ["uuid": "s1", "parentUuid": "a1", "sessionId": "02fd6142-32d6-4ced-a5fb-2e0e9ce6f39b", "timestamp": ts(2), "type": "system",
+             "subtype": "ui_telemetry", "systemPayload": ["uiEvent": [
+                "event.name": "nessy-cli.api_response", "event.timestamp": ts(2), "response_id": "nessy-review-r1",
+                "model": "tgpt/qwen36-35b-a3b-fp8", "status_code": 200, "duration_ms": 1450,
+                "input_token_count": 18400, "output_token_count": 1200, "cached_content_token_count": 12000,
+                "thoughts_token_count": 1600, "total_token_count": 21200
+             ]]],
+            ["uuid": "tc1", "parentUuid": "a1", "sessionId": "02fd6142-32d6-4ced-a5fb-2e0e9ce6f39b", "timestamp": ts(3), "type": "system",
+             "subtype": "ui_telemetry", "systemPayload": ["uiEvent": [
+                "event.name": "nessy-cli.tool_call", "event.timestamp": ts(3), "function_name": "run_shell_command",
+                "duration_ms": 210, "success": true, "status": "ok"
+             ]]],
+            ["uuid": "tr1", "parentUuid": "a1", "sessionId": "02fd6142-32d6-4ced-a5fb-2e0e9ce6f39b", "timestamp": ts(3), "type": "tool_result",
+             "message": ["role": "user", "parts": [["functionResponse": ["id": "c1", "name": "run_shell_command", "response": ["output": "{\"healthy\":true,\"workers\":4}"]]]]]],
+            ["uuid": "se1", "parentUuid": "tr1", "sessionId": "02fd6142-32d6-4ced-a5fb-2e0e9ce6f39b", "timestamp": ts(4), "type": "system",
+             "subtype": "ui_telemetry", "systemPayload": ["uiEvent": [
+                "event.name": "nessy-cli.api_error", "event.timestamp": ts(4), "model": "tgpt/qwen36-35b-a3b-fp8",
+                "status_code": 503, "duration_ms": 820, "error": "TGPT upstream gateway retry (503)"
+             ]]],
+            ["uuid": "a2", "parentUuid": "tr1", "sessionId": "02fd6142-32d6-4ced-a5fb-2e0e9ce6f39b", "timestamp": ts(6), "type": "assistant",
+             "model": "tgpt/qwen36-35b-a3b-fp8", "message": ["role": "model", "parts": [
+                ["text": "Сервис Nessy работает штатно: все 4 воркера активны, ошибок в очереди нет."]
+             ]]],
+            ["uuid": "s2", "parentUuid": "a2", "sessionId": "02fd6142-32d6-4ced-a5fb-2e0e9ce6f39b", "timestamp": ts(6), "type": "system",
+             "subtype": "ui_telemetry", "systemPayload": ["uiEvent": [
+                "event.name": "nessy-cli.api_response", "event.timestamp": ts(6), "response_id": "nessy-review-r2",
+                "model": "tgpt/qwen36-35b-a3b-fp8", "status_code": 200, "duration_ms": 1120,
+                "input_token_count": 21600, "output_token_count": 1800, "cached_content_token_count": 18000,
+                "thoughts_token_count": 1400, "total_token_count": 24800
+             ]]],
+            ["uuid": "s3", "parentUuid": "a2", "sessionId": "02fd6142-32d6-4ced-a5fb-2e0e9ce6f39b", "timestamp": ts(7), "type": "system",
+             "subtype": "ui_telemetry", "systemPayload": ["uiEvent": [
+                "event.name": "nessy-cli.api_response", "event.timestamp": ts(7), "response_id": "nessy-review-sub1",
+                "model": "tgpt/deepseek-v4-flash-0731", "subagent_name": "managed-auto-memory-extractor",
+                "status_code": 200, "duration_ms": 640,
+                "input_token_count": 12400, "output_token_count": 3200, "cached_content_token_count": 6000,
+                "thoughts_token_count": 1600, "total_token_count": 17200
+             ]]]
+        ]
+        var decoder = TranscriptDecoder(source: "nessy")
+        decoder.origin = "02fd6142-32d6-4ced-a5fb-2e0e9ce6f39b.jsonl"
+        for record in records { decoder.append(record) }
+        var transcript = (try? TranscriptUsageParser.annotate(.init(events: decoder.finish()), source: "nessy")) ?? .init(events: [])
+        transcript = (try? TranscriptTimingParser.annotate(transcript, source: "nessy")) ?? transcript
+        for idx in transcript.requests.indices {
+            let tariff = policy.tariff(for: transcript.requests[idx].model) ?? .free
+            var usage = transcript.requests[idx].usage.reported
+            usage.cost = tariff.cost(for: usage)
+            usage.costIsIncomplete = false
+            transcript.requests[idx].usage = usage
+            transcript.requests[idx].priced = true
+        }
+        return transcript
     }
 
     var transcriptServices: TranscriptServices {
@@ -362,6 +462,7 @@ enum ReviewSize: String, CaseIterable, Identifiable {
             if kind == "missing" { throw UsageError.processFailed(1, "Тестовый журнал не найден") }
             if kind == "empty" { return .init(events: []) }
             if kind == "service-events" || kind == "service-errors" { return ReviewServiceTranscript.sample }
+            if kind == "nessy" { return Self.nessySampleTranscript(policy: self?.store.customPricingPolicy ?? .default) }
             var transcript = kind == "telemetry" ? TelemetryReview.transcript() : TranscriptPreview.sample
             if kind == "partial" {
                 transcript.usageUncertain = true

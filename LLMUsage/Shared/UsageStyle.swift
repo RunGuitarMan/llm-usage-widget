@@ -26,6 +26,7 @@ extension UsageSource {
         case "codex": return .indigo
         case "gemini": return .blue
         case "opencode": return .teal
+        case "nessy": return Color(nsColor: .systemYellow)
         default: return .secondary
         }
     }

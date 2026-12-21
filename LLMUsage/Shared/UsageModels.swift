@@ -280,6 +280,251 @@ struct ModelExclusionPolicy: Codable, Equatable, Sendable {
     }
 }
 
+/// Rates in USD per 1M tokens. Keeping `isUserModified` separate from built-in defaults
+/// allows future app releases to update default corporate tariffs without overwriting user edits.
+struct CustomModelTariff: Codable, Equatable, Sendable {
+    var inputPerMillion: Double = 0
+    var outputPerMillion: Double = 0
+    var cacheReadPerMillion: Double = 0
+    var cacheWritePerMillion: Double = 0
+    var thoughtsPerMillion: Double? = nil
+    var isUserModified: Bool = false
+
+    static let free = Self(
+        inputPerMillion: 0,
+        outputPerMillion: 0,
+        cacheReadPerMillion: 0,
+        cacheWritePerMillion: 0,
+        thoughtsPerMillion: 0,
+        isUserModified: false
+    )
+
+    static let maximumPerMillion: Double = 1_000_000
+
+    var isValid: Bool {
+        let base = [inputPerMillion, outputPerMillion, cacheReadPerMillion, cacheWritePerMillion]
+        guard base.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= Self.maximumPerMillion }) else { return false }
+        if let thoughts = thoughtsPerMillion {
+            guard thoughts.isFinite && thoughts >= 0 && thoughts <= Self.maximumPerMillion else { return false }
+        }
+        return true
+    }
+
+    var isZero: Bool {
+        inputPerMillion == 0 && outputPerMillion == 0 && cacheReadPerMillion == 0
+            && cacheWritePerMillion == 0 && (thoughtsPerMillion ?? 0) == 0
+    }
+
+    var effectiveThoughtsPerMillion: Double {
+        thoughtsPerMillion ?? outputPerMillion
+    }
+
+    func cost(for usage: TokenUsage) -> Double {
+        let inputCost = Double(max(0, usage.input)) * (inputPerMillion / 1_000_000.0)
+        let outputCost = Double(max(0, usage.output)) * (outputPerMillion / 1_000_000.0)
+        let cacheReadCost = Double(max(0, usage.cacheRead)) * (cacheReadPerMillion / 1_000_000.0)
+        let cacheWriteCost = Double(max(0, usage.cacheCreate)) * (cacheWritePerMillion / 1_000_000.0)
+        let thoughtsCost = Double(max(0, usage.additional ?? 0)) * (effectiveThoughtsPerMillion / 1_000_000.0)
+        let total = inputCost + outputCost + cacheReadCost + cacheWriteCost + thoughtsCost
+        return total.isFinite && total >= 0 ? total : 0
+    }
+
+    var ccusageOverrideRates: [String: Double] {
+        let input = inputPerMillion / 1_000_000.0
+        let output = outputPerMillion / 1_000_000.0
+        let cacheRead = cacheReadPerMillion / 1_000_000.0
+        let cacheWrite = cacheWritePerMillion / 1_000_000.0
+        return [
+            "inputCostPerToken": input,
+            "outputCostPerToken": output,
+            "cacheReadInputTokenCost": cacheRead,
+            "cacheCreationInputTokenCost": cacheWrite,
+            "inputCostPerTokenAbove200kTokens": input,
+            "outputCostPerTokenAbove200kTokens": output,
+            "cacheReadInputTokenCostAbove200kTokens": cacheRead,
+            "cacheCreationInputTokenCostAbove200kTokens": cacheWrite
+        ]
+    }
+}
+
+struct CustomPricingPolicy: Codable, Equatable, Sendable {
+    static let tgptPrefix = "tgpt"
+    static let builtInPrefixDefaults: [String: CustomModelTariff] = [tgptPrefix: .free]
+    static let builtInModelDefaults: [String: CustomModelTariff] = [:]
+    static let presetTGPTModels: [String] = [
+        "tgpt/qwen35-397b-a17b-fp8",
+        "tgpt/qwen36-35b-a3b-fp8",
+        "tgpt/deepseek-v4-flash-0731"
+    ]
+    static let `default` = Self()
+
+    var prefixOverrides: [String: CustomModelTariff] = [:]
+    var modelOverrides: [String: CustomModelTariff] = [:]
+    var disabledPrefixes: Set<String> = []
+
+    var hasExplicitOverrides: Bool {
+        !prefixOverrides.isEmpty || !modelOverrides.isEmpty || !disabledPrefixes.isEmpty
+    }
+
+    static func normalizeModelKey(_ model: String) -> String {
+        model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    static func normalizePrefixKey(_ prefix: String) -> String {
+        var cleaned = prefix.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while cleaned.hasSuffix("*") { cleaned.removeLast() }
+        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned == "tgpt/" || cleaned == "tgpt" { return tgptPrefix }
+        return cleaned
+    }
+
+    static func isTGPTModel(_ model: String) -> Bool {
+        normalizeModelKey(model).hasPrefix(tgptPrefix)
+    }
+
+    var effectivePrefixes: [String: CustomModelTariff] {
+        var merged = Self.builtInPrefixDefaults
+        for (rawKey, tariff) in prefixOverrides where tariff.isValid {
+            let key = Self.normalizePrefixKey(rawKey)
+            if !key.isEmpty { merged[key] = tariff }
+        }
+        for disabled in disabledPrefixes {
+            merged.removeValue(forKey: Self.normalizePrefixKey(disabled))
+        }
+        return merged
+    }
+
+    var effectiveModelOverrides: [String: CustomModelTariff] {
+        var merged = Self.builtInModelDefaults
+        for (rawKey, tariff) in modelOverrides where tariff.isValid {
+            let key = Self.normalizeModelKey(rawKey)
+            if !key.isEmpty { merged[key] = tariff }
+        }
+        return merged
+    }
+
+    func hasDirectModelOverride(_ model: String) -> Bool {
+        let key = Self.normalizeModelKey(model)
+        return modelOverrides[key]?.isValid == true || Self.builtInModelDefaults[key]?.isValid == true
+    }
+
+    func matchingPrefix(for model: String) -> (prefix: String, tariff: CustomModelTariff)? {
+        let key = Self.normalizeModelKey(model)
+        guard !key.isEmpty else { return nil }
+        let ordered = effectivePrefixes.sorted {
+            $0.key.count == $1.key.count ? $0.key < $1.key : $0.key.count > $1.key.count
+        }
+        for (prefix, tariff) in ordered where tariff.isValid {
+            if key.hasPrefix(prefix) { return (prefix, tariff) }
+        }
+        return nil
+    }
+
+    func tariff(for model: String) -> CustomModelTariff? {
+        let key = Self.normalizeModelKey(model)
+        guard !key.isEmpty else { return nil }
+        if let exact = modelOverrides[key], exact.isValid { return exact }
+        if let builtIn = Self.builtInModelDefaults[key], builtIn.isValid { return builtIn }
+        return matchingPrefix(for: key)?.tariff
+    }
+
+    func overridesMap(for candidateModels: Set<String> = []) -> [String: [String: Double]] {
+        var result: [String: [String: Double]] = [:]
+        for (key, tariff) in effectiveModelOverrides where tariff.isValid {
+            result[key] = tariff.ccusageOverrideRates
+        }
+        let candidates = candidateModels.union(Self.presetTGPTModels)
+        for raw in candidates {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, let tariff = tariff(for: trimmed) else { continue }
+            let rates = tariff.ccusageOverrideRates
+            result[trimmed] = rates
+            result[Self.normalizeModelKey(trimmed)] = rates
+        }
+        return result
+    }
+
+    /// Ensures prefix-matched models (such as newly discovered `tgpt/...` IDs) and any
+    /// unpriced custom-tariff models receive exact costs even if they were unknown before the CLI ran.
+    func applying(to snapshot: UsageSnapshot, includeDirectOverrides: Bool = false) -> UsageSnapshot {
+        var updated = snapshot
+        updated.sessions = snapshot.sessions.map { applying(to: $0, includeDirectOverrides: includeDirectOverrides) }
+        return updated
+    }
+
+    func applying(to session: UsageSession, includeDirectOverrides: Bool = false) -> UsageSession {
+        let allModels = session.models + session.modelBreakdowns.map(\.id)
+        guard allModels.contains(where: { tariff(for: $0) != nil }) else { return session }
+        var result = session
+        if !result.modelBreakdowns.isEmpty {
+            var changed = false
+            for idx in result.modelBreakdowns.indices {
+                let modelID = result.modelBreakdowns[idx].id
+                guard let tariff = tariff(for: modelID) else { continue }
+                if includeDirectOverrides || !hasDirectModelOverride(modelID) || result.modelBreakdowns[idx].usage.costIsIncomplete == true {
+                    var partUsage = result.modelBreakdowns[idx].usage.reported
+                    partUsage.cost = tariff.cost(for: partUsage)
+                    partUsage.costIsIncomplete = false
+                    result.modelBreakdowns[idx].usage = partUsage
+                    changed = true
+                }
+            }
+            if changed {
+                let wasIncomplete = result.usage.costIsIncomplete == true
+                let otherReasons = (result.costReasons ?? []).filter { $0 != .missingPrice }
+                let stillMissingPrice = result.modelBreakdowns.contains { $0.usage.costIsIncomplete == true }
+                var sum = result.modelBreakdowns.reduce(TokenUsage.zero) { $0 + $1.usage }
+                var remainingReasons = otherReasons
+                if stillMissingPrice { remainingReasons.append(.missingPrice) }
+                remainingReasons = Array(Set(remainingReasons)).sorted { $0.rawValue < $1.rawValue }
+                sum.costIsIncomplete = !remainingReasons.isEmpty || (wasIncomplete && result.costReasons == nil && stillMissingPrice)
+                result.usage = sum
+                result.costReasons = remainingReasons.isEmpty ? nil : remainingReasons
+                if sum.costIsIncomplete != true {
+                    result.costDiagnostics = nil
+                } else if let diagnostics = result.costDiagnostics {
+                    let unpricedParts = result.modelBreakdowns.filter { $0.usage.costIsIncomplete == true }
+                    let unpricedModels = Set(unpricedParts.map(\.id).filter { !$0.isEmpty })
+                    let unpricedTokens = unpricedParts.reduce(Int64(0)) { $0 + $1.usage.total }
+                    result.costDiagnostics = diagnostics.compactMap { diag in
+                        guard diag.reason == .missingPrice else {
+                            var copy = diag
+                            copy.countedCost = max(0, sum.cost)
+                            return copy
+                        }
+                        guard stillMissingPrice else { return nil }
+                        var copy = diag
+                        copy.models = Array(unpricedModels).sorted()
+                        copy.unpricedTokens = max(0, unpricedTokens)
+                        copy.countedCost = max(0, sum.cost)
+                        return copy
+                    }
+                    if result.costDiagnostics?.isEmpty == true { result.costDiagnostics = nil }
+                }
+            }
+        } else if result.models.count == 1, let modelID = result.models.first, let tariff = tariff(for: modelID) {
+            if includeDirectOverrides || !hasDirectModelOverride(modelID) || result.usage.costIsIncomplete == true {
+                var raw = result.usage.reported
+                raw.cost = tariff.cost(for: raw)
+                let otherReasons = (result.costReasons ?? []).filter { $0 != .missingPrice }
+                raw.costIsIncomplete = !otherReasons.isEmpty
+                result.usage = raw
+                result.costReasons = otherReasons.isEmpty ? nil : otherReasons
+                if raw.costIsIncomplete != true { result.costDiagnostics = nil }
+            }
+        }
+        return result
+    }
+
+    var fingerprint: String? {
+        guard hasExplicitOverrides else { return nil }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(self) else { return "custom" }
+        return data.base64EncodedString()
+    }
+}
+
 /// Raw model allocations also travel with historical daily totals.
 struct ModelUsageComponent: Codable, Equatable, Sendable {
     var models: [String]
@@ -304,8 +549,8 @@ enum UsageSource {
         ["claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "amp": "Amp",
          "droid": "Droid", "codebuff": "Codebuff", "hermes": "Hermes", "pi": "pi-agent",
          "goose": "Goose", "kilo": "Kilo", "copilot": "GitHub Copilot", "gemini": "Gemini CLI",
-         "antigravity": "Antigravity", "kimi": "Kimi", "qwen": "Qwen", "openclaw": "OpenClaw",
-         "grok": "Grok Build", "zcode": "ZCode"][id] ?? id
+         "antigravity": "Antigravity", "kimi": "Kimi", "qwen": "Qwen", "nessy": "Nessy",
+         "openclaw": "OpenClaw", "grok": "Grok Build", "zcode": "ZCode"][id] ?? id
     }
 
     static func sessionID(agent: String, rawID: String) -> String {

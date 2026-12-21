@@ -54,7 +54,7 @@ private actor RegressionService: CCUsageServing {
 }
 
 /// Exercises the actual resolver/process/decoder pipeline without accessing user logs.
-private struct RegressionCLI {
+struct RegressionCLI {
     let directory: URL
     var executable: String { directory.appendingPathComponent("ccusage").path }
     static let claude = #"{"sessions":[{"sessionId":"shared","modelsUsed":["opus"],"inputTokens":20,"outputTokens":2,"totalTokens":22,"totalCost":2,"lastActivity":"2026-09-28T12:00:00Z","projectPath":"/fixture/project","modelBreakdowns":[{"modelName":"opus","inputTokens":20,"outputTokens":2,"cost":2}]}],"totals":{"totalCost":999}}"#

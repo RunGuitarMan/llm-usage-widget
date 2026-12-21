@@ -205,7 +205,7 @@ struct TranscriptUserAttribution {
 }
 
 enum TranscriptUsageParser {
-    static let supportedSources: Set<String> = ["claude", "codex", "gemini"]
+    static let supportedSources: Set<String> = ["claude", "codex", "gemini", "nessy"]
     static let maximumRequests = 50_000
 
     private struct CodexTurn {
@@ -260,6 +260,24 @@ enum TranscriptUsageParser {
         // Codex's cumulative counter is thread-wide, while response ownership
         // and the model/tier used to price it belong to an individual turn.
         var previous: [String: Int64]?
+        var nessyPendingEvents: [String] = []
+        var nessyUnlinkedRequestIndexes: [Int] = []
+        var nessySeenKeys = Set<String>()
+        var nessyEventsByUUID: [String: [String]] = [:]
+        var nessyEventsByParentUUID: [String: [String]] = [:]
+        if source == "nessy" {
+            for rec in sourceRecords {
+                let visible = references[rec.id] ?? []
+                guard !visible.isEmpty else { continue }
+                let obj = rec.parsedObject
+                if let uuid = (obj["uuid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !uuid.isEmpty {
+                    nessyEventsByUUID[uuid, default: []].append(contentsOf: visible)
+                }
+                if let parent = (obj["parentUuid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !parent.isEmpty {
+                    nessyEventsByParentUUID[parent, default: []].append(contentsOf: visible)
+                }
+            }
+        }
         var serial = 0
         var sequence = 0
         func append(model: String, date: Date?, events: [String], billing: TranscriptBilling,
@@ -423,7 +441,7 @@ enum TranscriptUsageParser {
                        usage: usage, reasoning: tokens["reasoning_output_tokens", default: 0], effort: turnEffort, key: nil)
                 let consumed = Set(pending)
                 turn.pending.removeAll { consumed.contains($0) }
-            } else {
+            } else if source == "gemini" {
                 guard root["type"] as? String == "gemini", let raw = root["tokens"] as? [String: Any] else { continue }
                 let aliases = ["input": ["input", "prompt", "input_tokens", "prompt_tokens"], "output": ["output", "candidates", "output_tokens", "candidates_tokens"],
                     "cached": ["cached", "cached_tokens"], "thoughts": ["thoughts", "reasoning", "thoughts_tokens", "reasoning_tokens"],
@@ -447,6 +465,104 @@ enum TranscriptUsageParser {
                        usage: .init(input: input, output: output, cacheRead: cached,
                             additional: max(thoughts, tokens["total", default: input + output + cached + thoughts] - input - output - cached), costIsIncomplete: true),
                        reasoning: thoughts, effort: geminiEffort, key: (root["id"] as? String).map { "gemini|" + $0 })
+            } else if source == "nessy" {
+                let type = root["type"] as? String ?? ""
+                if type == "user" {
+                    nessyPendingEvents.removeAll()
+                    nessyUnlinkedRequestIndexes.removeAll()
+                    continue
+                }
+                if !events.isEmpty {
+                    if let waitingIndex = nessyUnlinkedRequestIndexes.first {
+                        nessyUnlinkedRequestIndexes.removeFirst()
+                        var seen = Set<String>()
+                        transcript.requests[waitingIndex].eventIDs = (transcript.requests[waitingIndex].eventIDs + events)
+                            .filter { seen.insert($0).inserted }
+                    } else {
+                        for id in events where !nessyPendingEvents.contains(id) {
+                            nessyPendingEvents.append(id)
+                        }
+                    }
+                }
+                // Strictly count `system` / `ui_telemetry` / `nessy-cli.api_response` with `status_code == 200`.
+                // `assistant.usageMetadata` duplicates these counters and must never be summed.
+                guard type == "system",
+                      root["subtype"] as? String == "ui_telemetry",
+                      let systemPayload = root["systemPayload"] as? [String: Any],
+                      let uiEvent = systemPayload["uiEvent"] as? [String: Any],
+                      uiEvent["event.name"] as? String == "nessy-cli.api_response" else { continue }
+                guard let statusRaw = uiEvent["status_code"], number(statusRaw) == 200 else { continue }
+                let callDate = (uiEvent["event.timestamp"] as? String).flatMap(FastISO8601.parse) ?? date
+                guard let rawInput = uiEvent["input_token_count"].flatMap(number),
+                      let output = uiEvent["output_token_count"].flatMap(number) else {
+                    transcript.markUsageUncertain(at: callDate); continue
+                }
+                var rawCached: Int64 = 0
+                if let val = uiEvent["cached_content_token_count"] {
+                    guard let parsed = number(val) else { transcript.markUsageUncertain(at: callDate); continue }
+                    rawCached = parsed
+                }
+                var thoughts: Int64 = 0
+                if let val = uiEvent["thoughts_token_count"] {
+                    guard let parsed = number(val) else { transcript.markUsageUncertain(at: callDate); continue }
+                    thoughts = parsed
+                }
+                var rawTotal: Int64?
+                if let val = uiEvent["total_token_count"] {
+                    guard let parsed = number(val) else { transcript.markUsageUncertain(at: callDate); continue }
+                    rawTotal = parsed
+                }
+                let cached = min(rawInput, rawCached)
+                let uncachedInput = rawInput - cached
+                let extraThoughts = max(thoughts, rawTotal.map { max(0, $0 - uncachedInput - cached - output) } ?? thoughts)
+                guard uncachedInput + cached + output + extraThoughts > 0 else { continue }
+
+                let rawModel = (uiEvent["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let nessyModel = rawModel.isEmpty ? "unknown" : rawModel
+                let responseID = (uiEvent["response_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let uuid = (root["uuid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let parentUUID = (root["parentUuid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let dedupKey: String? = !responseID.isEmpty ? "nessy|r:" + responseID : (!uuid.isEmpty ? "nessy|u:" + uuid : nil)
+                if let dedupKey, !nessySeenKeys.insert(dedupKey).inserted { continue }
+
+                let subagentName = (uiEvent["subagent_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let isSubagent = !subagentName.isEmpty
+                var linkedEvents: [String] = []
+                if !isSubagent {
+                    if !parentUUID.isEmpty, let direct = nessyEventsByUUID[parentUUID], !direct.isEmpty {
+                        linkedEvents = direct
+                        nessyPendingEvents.removeAll { direct.contains($0) }
+                    } else if !uuid.isEmpty, let child = nessyEventsByParentUUID[uuid], !child.isEmpty {
+                        linkedEvents = child
+                        nessyPendingEvents.removeAll { child.contains($0) }
+                    } else if !nessyPendingEvents.isEmpty {
+                        linkedEvents = nessyPendingEvents
+                        nessyPendingEvents.removeAll()
+                    }
+                }
+                let billingTokens: [String: Int64] = [
+                    "input": uncachedInput,
+                    "cached": cached,
+                    "output": output,
+                    "thoughts": extraThoughts,
+                    "total": uncachedInput + cached + output + extraThoughts
+                ]
+                let nessyEffort = TranscriptEffort.extract(from: uiEvent, outer: root, model: nessyModel)
+                let beforeCount = transcript.requests.count
+                append(
+                    model: nessyModel,
+                    date: callDate,
+                    events: linkedEvents,
+                    billing: .init(tokens: billingTokens),
+                    usage: .init(input: uncachedInput, output: output, cacheRead: cached, additional: extraThoughts, costIsIncomplete: true),
+                    reasoning: extraThoughts,
+                    effort: nessyEffort,
+                    key: nil,
+                    sidechain: isSubagent
+                )
+                if !isSubagent && linkedEvents.isEmpty && transcript.requests.count > beforeCount {
+                    nessyUnlinkedRequestIndexes.append(transcript.requests.count - 1)
+                }
             }
             guard transcript.requests.count <= maximumRequests else { throw UsageError.outputTooLarge }
         }

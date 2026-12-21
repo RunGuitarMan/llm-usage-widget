@@ -10,6 +10,7 @@ import QuartzCore
     }
     private static var firstPresentation: Geometry?
     private static var firstPresentationWasHidden = false
+    private(set) static var baselineSidebarRadius: CGFloat?
 
     static func recordFirstPresentation(_ window: NSWindow) {
         guard firstPresentation == nil else { return }
@@ -17,7 +18,7 @@ import QuartzCore
         firstPresentation = try? geometry(window)
     }
 
-    private static func geometry(_ window: NSWindow) throws -> Geometry {
+    static func geometry(_ window: NSWindow) throws -> Geometry {
         guard let content = window.contentView, let table = ReviewCheck.sidebar(in: content) else {
             throw NSError(domain: "WindowChromeChecks", code: 1, userInfo: [NSLocalizedDescriptionKey: "Missing native sidebar"])
         }
@@ -39,6 +40,16 @@ import QuartzCore
                         toolbarControls: window.toolbar?.items.compactMap(\.view).count ?? 0)
     }
 
+    static func verifySidebarRadius(_ window: NSWindow, _ context: String) throws {
+        let actual = try geometry(window)
+        try ReviewCheck.require(actual.sidebarRadius > 8,
+                                "Sidebar lost concentric radius during \(context): \(actual.sidebarRadius)")
+        if let expected = baselineSidebarRadius {
+            try ReviewCheck.require(abs(actual.sidebarRadius - expected) < 0.1,
+                                    "Sidebar radius changed during \(context): \(expected) -> \(actual.sidebarRadius)")
+        }
+    }
+
     private static func requireSame(_ actual: Geometry, _ expected: Geometry, _ context: String) throws {
         try ReviewCheck.require(abs(actual.sidebarRadius - expected.sidebarRadius) < 0.1,
                                 "Sidebar radius changed during \(context): \(expected.sidebarRadius) -> \(actual.sidebarRadius)")
@@ -53,6 +64,8 @@ import QuartzCore
         try await ReviewCheck.select("overview", in: review)
         try await ReviewCheck.wait("Initial dashboard remained transparent") { window.alphaValue == 1 }
         let settled = try geometry(window)
+        try ReviewCheck.require(settled.sidebarRadius > 8, "Initial dashboard sidebar did not become concentric")
+        baselineSidebarRadius = settled.sidebarRadius
         try ReviewCheck.require(firstPresentationWasHidden, "First toolbar layout was already visible")
         guard let firstPresentation else {
             try ReviewCheck.require(false, "First presentation did not contain native sidebar glass"); return
@@ -87,9 +100,7 @@ import QuartzCore
                     review.store.selectedSessionID = nil
                     try await ReviewCheck.wait("Inspector kept its minimum after closing") { window.contentMinSize.width == 860 }
                     try await ReviewCheck.wait("Inspector did not finish closing") {
-                        guard let split = ReviewCheck.views(NSSplitView.self, in: window.contentView!).last,
-                              let inspector = split.arrangedSubviews.last else { return false }
-                        return split.arrangedSubviews.count == 1 || split.isSubviewCollapsed(inspector)
+                        DashboardWindowCoordinator.isInspectorCollapsed(in: window)
                     }
                     try await ReviewCheck.resize(window, width: 860)
                     try requireSame(geometry(window), normal, "closing inspector and narrowing")

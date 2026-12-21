@@ -89,6 +89,45 @@ struct TranscriptServiceEvent: Sendable {
         return (service, text, isError)
     }
 
+    static func decodeNessy(_ root: [String: Any]) -> (service: Self, text: String, isError: Bool)? {
+        guard root["type"] as? String == "system" else { return nil }
+        let subtype = root["subtype"] as? String
+        let payload = TranscriptJSON.object(root["systemPayload"])
+        if subtype == "chat_compression" {
+            let service = Self(
+                kind: .compaction,
+                tokensBefore: integer(payload["originalTokenCount"] ?? payload["preTokens"]),
+                tokensAfter: integer(payload["newTokenCount"] ?? payload["postTokens"]),
+                duration: number(payload["durationMs"] ?? payload["duration_ms"]).map { $0 / 1000 }
+            )
+            return (service, content(payload["summary"] ?? payload["content"]), false)
+        }
+        guard subtype == "ui_telemetry" else { return nil }
+        let uiEvent = TranscriptJSON.object(payload["uiEvent"])
+        let eventName = uiEvent["event.name"] as? String
+        if eventName == "nessy-cli.api_error" {
+            let service = Self(
+                kind: .apiError,
+                duration: number(uiEvent["duration_ms"]).map { $0 / 1000 }
+            )
+            let header = [nonempty(uiEvent["model"]), nonempty(uiEvent["error_type"]),
+                          integer(uiEvent["status_code"]).map { "HTTP \($0)" }].compactMap { $0 }.joined(separator: " · ")
+            let detail = unique([header, errorText(uiEvent["error_message"] ?? uiEvent["error"] ?? uiEvent["message"])])
+            return (service, detail, true)
+        }
+        if eventName == "nessy-cli.api_response",
+           let status = integer(uiEvent["status_code"]), status != 200 {
+            let service = Self(
+                kind: .apiError,
+                duration: number(uiEvent["duration_ms"]).map { $0 / 1000 }
+            )
+            let detail = unique([[nonempty(uiEvent["model"]), "HTTP \(status)"].compactMap { $0 }.joined(separator: " · "),
+                                 errorText(uiEvent["error_message"] ?? uiEvent["error"] ?? uiEvent["message"])])
+            return (service, detail, true)
+        }
+        return nil
+    }
+
     private static func nonempty(_ value: Any?) -> String? {
         guard let value = value as? String, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return value

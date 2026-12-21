@@ -21,6 +21,41 @@ struct UsageSettingsView: View {
     }
 
     var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Spacer()
+                Picker(L10n.text("Раздел настроек"), selection: $store.settingsTab) {
+                    ForEach(SettingsSectionTab.allCases) { sectionTab in
+                        Text(sectionTab.title).tag(sectionTab)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 280)
+                .accessibilityLabel(L10n.text("Раздел настроек"))
+                .accessibilityIdentifier("settings-section-picker")
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
+            .padding(.bottom, 8)
+            Divider().opacity(0.45)
+
+            if store.settingsTab == .pricing {
+                CustomPricingSettingsView(store: store)
+            } else {
+                generalSettingsForm
+            }
+        }
+        .onChange(of: store.showStorageSettings) { _, show in
+            if show {
+                store.settingsTab = .general
+                showStorage = true
+            }
+        }
+    }
+
+    private var generalSettingsForm: some View {
         ScrollViewReader { proxy in
         Form {
             Section(L10n.text("Основные")) {
@@ -171,7 +206,6 @@ struct UsageSettingsView: View {
             budgetText = UsageFormat.decimal(store.budgetAmount)
             showStorage = store.showStorageSettings || store.storageError != nil
         }
-        .onChange(of: store.showStorageSettings) { _, show in if show { showStorage = true } }
         .onChange(of: store.storageError?.errorDescription) { _, error in if error != nil { showStorage = true } }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in updateLoginStatus() }
         .task(id: store.showStorageSettings) {

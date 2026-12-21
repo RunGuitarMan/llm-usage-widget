@@ -175,10 +175,45 @@ private struct TranscriptCheckFailure: Error, CustomStringConvertible { var desc
         await check("Chat: missing and unsupported sources never fabricate a conversation") {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             let service = TranscriptService(home: root, environment: [:])
-            for source in ["claude", "antigravity", "future-source"] {
+            for source in ["claude", "nessy", "antigravity", "future-source"] {
                 do { _ = try await service.load(session: session(source)); throw TranscriptCheckFailure(description: "Missing source reported success") }
                 catch is TranscriptError { }
             }
+        }
+        await check("Chat: Nessy thinking parts, tool calls/results, NESSY_HOME discovery and .runtime.json/history exclusion") {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let sessionID = "02fd6142-32d6-4ced-a5fb-2e0e9ce6f39b"
+            let chats = root.appendingPathComponent(".nessy/projects/-Users-dev-App/chats")
+            let history = root.appendingPathComponent(".nessy/history/-Users-dev-App")
+            try FileManager.default.createDirectory(at: chats, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: history, withIntermediateDirectories: true)
+
+            let log = [
+                #"{"uuid":"u1","sessionId":"02fd6142-32d6-4ced-a5fb-2e0e9ce6f39b","timestamp":"2026-10-08T10:00:00Z","type":"user","cwd":"/Users/dev/App","message":{"role":"user","parts":[{"text":"Check service"}]}}"#,
+                #"{"uuid":"a1","parentUuid":"u1","sessionId":"02fd6142-32d6-4ced-a5fb-2e0e9ce6f39b","timestamp":"2026-10-08T10:00:02Z","type":"assistant","model":"tgpt/qwen35-397b-a17b-fp8","message":{"role":"model","parts":[{"text":"Inspecting status first.","thought":true},{"text":"Running CLI check."},{"functionCall":{"id":"c1","name":"run_shell_command","args":{"command":"nessy status"}}}]},"usageMetadata":{"promptTokenCount":1200,"candidatesTokenCount":60,"thoughtsTokenCount":140,"totalTokenCount":1400}}"#,
+                #"{"uuid":"tr1","parentUuid":"a1","sessionId":"02fd6142-32d6-4ced-a5fb-2e0e9ce6f39b","timestamp":"2026-10-08T10:00:03Z","type":"tool_result","message":{"role":"user","parts":[{"functionResponse":{"id":"c1","name":"run_shell_command","response":{"output":"healthy"}}}]}}"#
+            ].joined(separator: "\n") + "\n"
+            try log.write(to: chats.appendingPathComponent("\(sessionID).jsonl"), atomically: true, encoding: .utf8)
+            try #"{"pid":4242,"status":"running"}"#.write(to: chats.appendingPathComponent("\(sessionID).runtime.json"), atomically: true, encoding: .utf8)
+            try #"{"type":"user","message":{"role":"user","parts":[{"text":"history checkpoint must be ignored"}]}}"#
+                .write(to: history.appendingPathComponent("\(sessionID).jsonl"), atomically: true, encoding: .utf8)
+
+            let target = UsageSession(id: "nessy:" + sessionID, models: ["tgpt/qwen35-397b-a17b-fp8"], usage: .zero, agent: "nessy", originalID: sessionID)
+            let result = try await TranscriptService(home: root, environment: [:]).load(session: target)
+            try require(result.files.map(\.lastPathComponent) == ["\(sessionID).jsonl"], "Runtime metadata or history checkpoint leaked into Nessy chat files: \(result.files)")
+            try require(result.events.map(\.kind) == [.user, .assistant, .tool], "Unexpected Nessy timeline kinds: \(result.events.map(\.kind))")
+            try require(result.events[1].thinking?.text == "Inspecting status first."
+                && result.events[1].thinking?.tokens == 140
+                && result.events[1].thinking?.tokenSource == .recorded, "Nessy inline thought block or usageMetadata thoughtsTokenCount lost")
+            try require(result.events[2].title == "run_shell_command" && result.events[2].hasResult && result.events[2].output.contains("healthy"),
+                        "Nessy functionCall / functionResponse tool pair was not linked")
+
+            let customHome = try await TranscriptService(
+                home: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
+                environment: ["NESSY_HOME": " /nonexistent , " + root.appendingPathComponent(".nessy").path + " "]
+            ).load(session: target)
+            try require(customHome.events.count == 3, "Comma-separated NESSY_HOME failed to discover Nessy chat")
         }
         await check("Chat: Antigravity brain transcript_full.jsonl is discovered and decoded") {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

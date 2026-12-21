@@ -55,7 +55,45 @@ import SwiftUI
                 }
             }
             print("PASS Production toolbar stays unique and trailing; sidebar selection/keyboard navigation in \(language.rawValue)")
-            store.tab = .overview
+            store.tab = .settings
+            store.settingsTab = .pricing
+            try await ReviewCheck.settle()
+            for width: CGFloat in [860, 1080] {
+                try await ReviewCheck.resize(window, width: width)
+                try ReviewCheck.toolbar(review)
+            }
+            let baselineNonNessyCost = store.snapshot?.sessions.filter { $0.sourceID != "nessy" }.reduce(0.0) { $0 + $1.usage.cost } ?? 0
+            try ReviewCheck.require(
+                CustomPricingPolicy.presetTGPTModels.allSatisfy { store.knownTGPTModels.contains($0) },
+                "Custom pricing tab lost preset TGPT models: \(store.knownTGPTModels)"
+            )
+            store.setCustomPrefixTariff(
+                CustomModelTariff(inputPerMillion: 2.0, outputPerMillion: 10.0, cacheReadPerMillion: 0.5, cacheWritePerMillion: 0, thoughtsPerMillion: 10.0, isUserModified: true),
+                for: "tgpt"
+            )
+            try await ReviewCheck.wait("Custom tgpt* tariff did not recalculate Nessy session cost") {
+                (store.snapshot?.sessions.first(where: { $0.sourceID == "nessy" })?.usage.cost ?? 0) > 0.3
+            }
+            let nonNessyAfterOverride = store.snapshot?.sessions.filter { $0.sourceID != "nessy" }.reduce(0.0) { $0 + $1.usage.cost } ?? 0
+            try ReviewCheck.require(
+                abs(nonNessyAfterOverride - baselineNonNessyCost) < 1e-9,
+                "Custom tgpt* tariff altered non-tgpt agent costs: \(baselineNonNessyCost) -> \(nonNessyAfterOverride)"
+            )
+            store.resetCustomPrefixTariff(for: "tgpt")
+            try await ReviewCheck.wait("Resetting tgpt* tariff did not restore $0 Nessy cost") {
+                store.snapshot?.sessions.first(where: { $0.sourceID == "nessy" })?.usage.cost == 0
+            }
+            store.settingsTab = .general
+            try await ReviewCheck.settle()
+            try await ReviewCheck.select("source-nessy", in: review)
+            try ReviewCheck.require(
+                store.sourceFilter == "nessy"
+                    && store.displaySnapshot?.sessions.count == 1
+                    && store.displaySnapshot?.totals.cost == 0
+                    && store.displaySnapshot?.totals.costIsIncomplete != true,
+                "Nessy source filter did not display $0 complete cost"
+            )
+            try await ReviewCheck.select("overview", in: review)
             store.sessionList.setExpanded(false)
             try await ReviewCheck.settle()
             let compactScrolls = Set(ReviewCheck.views(NSScrollView.self, in: host)
@@ -80,12 +118,15 @@ import SwiftUI
             try await ReviewCheck.wait("Inspector did not reserve its minimum width") { window.contentMinSize.width >= 1160 }
             try await ReviewCheck.resize(window, width: 1160)
             store.selectedSessionID = nil
-            try await ReviewCheck.wait("Closing inspector did not release its minimum width") { window.contentMinSize.width == normal }
+            try await ReviewCheck.wait("Closing inspector did not release its minimum width") {
+                window.contentMinSize.width == normal && DashboardWindowCoordinator.isInspectorCollapsed(in: window)
+            }
             try await ReviewCheck.resize(window, width: 860)
+            try WindowChromeChecks.verifySidebarRadius(window, "WindowChecks (\(language.rawValue))")
             try ReviewCheck.require(review.dashboard === window, "Checks replaced the production window")
-            print("PASS Production viewport/search/inspector geometry in \(language.rawValue)")
+            print("PASS Production viewport/search/inspector/Nessy/pricing geometry in \(language.rawValue)")
 
-            for scenario in ["chat-normal", "chat-expensive", "chat-analytics", "chat-tools", "chat-errors"] {
+            for scenario in ["chat-normal", "chat-nessy", "chat-expensive", "chat-analytics", "chat-tools", "chat-errors"] {
                 try await ReviewCheck.select(scenario, in: review)
                 guard let sheet = window.attachedSheet else { try ReviewCheck.require(false, "Chat bypassed production sheet"); return }
                 for width: CGFloat in [680, 900, 680] {

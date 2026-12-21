@@ -14,8 +14,9 @@ struct UsageDataContext: Codable, Equatable, Sendable {
     // Synthesized decoding keeps that absence as nil, distinct from either new mode.
     var updateMode: UsageUpdateMode? = .allAgents
     var engineID: String? = nil
+    var customPricingFingerprint: String? = nil
 
-    /// Old engine results remain displayable, never reusable for a fresh calculation.
+    /// Old engine or tariff results remain displayable, never reusable for a fresh calculation.
     func canDisplay(alongside other: Self) -> Bool {
         timezone == other.timezone && updateMode == other.updateMode
             && (customPath == other.customPath || engineID == nil && other.engineID != nil)
@@ -30,6 +31,7 @@ struct DailyUsageTotal: Codable, Equatable, Identifiable, Sendable {
     var usageComponents: [ModelUsageComponent]? = nil
     var reportedUsage: TokenUsage? = nil
     var engineID: String? = nil
+    var customPricingFingerprint: String? = nil
     var id: String { day.cacheKey }
     var costReasons: [UsageCostReason]? = nil
     // A snapshot collected before midnight is never promoted to a complete day at rollover.
@@ -41,6 +43,7 @@ struct DailyUsageTotal: Codable, Equatable, Identifiable, Sendable {
         sessionCount = snapshot.sessions.count
         capturedAt = snapshot.generatedAt
         engineID = snapshot.dataContext?.engineID
+        customPricingFingerprint = snapshot.dataContext?.customPricingFingerprint
         costReasons = snapshot.costReasons
         reportedUsage = snapshot.sessions.reduce(.zero) { $0 + $1.usage.reported }
         // Keep model allocations, not session IDs, paths or transcripts, in history.
@@ -105,6 +108,7 @@ struct UsageHistory: Codable, Equatable, Sendable {
         points(ending: today).reversed().filter { point in
             point.day != today && (point.total == nil || point.total?.isPartialDay == true
                 || point.total?.engineID != context.engineID
+                || point.total?.customPricingFingerprint != context.customPricingFingerprint
                 || point.total!.capturedAt > now
                 || now.timeIntervalSince(point.total!.capturedAt) >= Self.completedDayRefreshInterval)
         }.map(\.day)
